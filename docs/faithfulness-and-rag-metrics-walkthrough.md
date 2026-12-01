@@ -93,10 +93,6 @@ The gate **loosened**, or off-corpus answers are getting through (hallucination 
 
 The gate **tightened**, or the retrieval signal used for gating changed — good questions now get “I don’t have context.”
 
-### Real regression this caught
-
-**Gating on RRF score instead of cosine similarity.** Unit tests still passed. False-refusal (and the calibration story below) is what surfaced it.
-
 ---
 
 ## 4. Why RAG quality drift is hard — and what makes a metric usable
@@ -227,7 +223,6 @@ End-to-end can **hide** a stage regression: cheap/fast requests average the pain
 | Refusal rate drops means? | Gate loosened, or off-corpus answers getting through. |
 | False-refusal rate? | Grounded gold questions that started refusing. |
 | False-refusal rises means? | Gate tightened, or gating signal changed. |
-| Regression false-refusal caught? | Gating on RRF instead of cosine. Unit tests still passed. |
 | Honest limit of faithfulness harness? | Small hand-built gold set. Catches regressions; not absolute quality. |
 | Why isn’t one metric enough for drift? | Can’t separate retrieval failure from generation failure. |
 | Why is RAG quality drift silent? | Bad output looks like good output. Nothing throws. |
