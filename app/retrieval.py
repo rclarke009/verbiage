@@ -14,10 +14,24 @@ from app.source_url import resolved_source_url
 
 
 def retrieve_top_k(
-    conn, query_vec, top_k, doc_id=None, embedding_model: str | None = None
+    conn,
+    query_vec,
+    top_k,
+    doc_id=None,
+    embedding_model: str | None = None,
+    report_type: str | None = None,
+    untyped_only: bool = False,
 ) -> list[RetrievedChunk]:
     """Postgres similarity search over the shared library; returns top_k chunks as RetrievedChunk."""
-    rows = retrieve_top_k_pg(conn, query_vec, top_k, doc_id, embedding_model=embedding_model)
+    rows = retrieve_top_k_pg(
+        conn,
+        query_vec,
+        top_k,
+        doc_id,
+        embedding_model=embedding_model,
+        report_type=report_type,
+        untyped_only=untyped_only,
+    )
     return [
         RetrievedChunk(
             chunk_id=chunk_id,
@@ -28,8 +42,9 @@ def retrieve_top_k(
             source=src,
             source_url=resolved_source_url(src, doc_id_val, src_url),
             section_label=section_label,
+            report_type=report_type_val,
         )
-        for chunk_id, doc_id_val, score, content, title, src, src_url, section_label in rows
+        for chunk_id, doc_id_val, score, content, title, src, src_url, section_label, report_type_val in rows
     ]
 
 
@@ -174,13 +189,25 @@ def lexical_query_text(question: str) -> str:
 
 
 def retrieve_top_k_lexical(
-    conn, query_text: str, top_k: int, doc_id: str | None = None
+    conn,
+    query_text: str,
+    top_k: int,
+    doc_id: str | None = None,
+    report_type: str | None = None,
+    untyped_only: bool = False,
 ) -> list[RetrievedChunk]:
     """Postgres full-text (lexical) search; returns top_k chunks as RetrievedChunk.
 
     score is ts_rank (NOT comparable to the cosine scores from retrieve_top_k).
     """
-    rows = retrieve_top_k_lexical_pg(conn, query_text, top_k, doc_id)
+    rows = retrieve_top_k_lexical_pg(
+        conn,
+        query_text,
+        top_k,
+        doc_id,
+        report_type=report_type,
+        untyped_only=untyped_only,
+    )
     return [
         RetrievedChunk(
             chunk_id=chunk_id,
@@ -191,8 +218,9 @@ def retrieve_top_k_lexical(
             source=src,
             source_url=resolved_source_url(src, doc_id_val, src_url),
             section_label=section_label,
+            report_type=report_type_val,
         )
-        for chunk_id, doc_id_val, score, content, title, src, src_url, section_label in rows
+        for chunk_id, doc_id_val, score, content, title, src, src_url, section_label, report_type_val in rows
     ]
 
 @dataclass
@@ -270,14 +298,32 @@ def retrieve_top_k_hybrid(
     embedding_model: str | None = None,
     candidate_k: int | None = None,
     rrf_k: int = 60,
+    report_type: str | None = None,
+    untyped_only: bool = False,
 ) -> list[FusedHit]:
     """Hybrid retrieval: fuse vector + lexical results with RRF, return top_k FusedHits.
 
     Pulls a larger candidate pool from each retriever (``candidate_k``) so the
     fusion has room to rerank, then trims to ``top_k``. Each FusedHit carries the
     RRF score plus the cosine/ts_rank components for metrics and debugging.
+    ``report_type`` restricts both retrievers to that document type before fusion.
     """
     pool = candidate_k or max(top_k * 4, 20)
-    vector_hits = retrieve_top_k(conn, query_vec, pool, doc_id, embedding_model=embedding_model)
-    lexical_hits = retrieve_top_k_lexical(conn, query_text, pool, doc_id)
+    vector_hits = retrieve_top_k(
+        conn,
+        query_vec,
+        pool,
+        doc_id,
+        embedding_model=embedding_model,
+        report_type=report_type,
+        untyped_only=untyped_only,
+    )
+    lexical_hits = retrieve_top_k_lexical(
+        conn,
+        query_text,
+        pool,
+        doc_id,
+        report_type=report_type,
+        untyped_only=untyped_only,
+    )
     return _rrf_fuse(vector_hits, lexical_hits, top_k, k=rrf_k)

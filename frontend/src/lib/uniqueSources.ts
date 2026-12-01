@@ -8,6 +8,7 @@ export type UniqueSource = {
   source?: string
   sections: string[]
   downloadable: boolean
+  reportType?: string | null
 }
 
 const DRIVE_FILE_IN_URL = /\/(?:file|document)\/d\/([a-zA-Z0-9_-]+)/
@@ -48,6 +49,7 @@ export function uniqueSourcesByDoc(sources: Source[]): UniqueSource[] {
         source: src.source,
         sections: section ? [section] : [],
         downloadable: false,
+        reportType: src.report_type,
       })
       return
     }
@@ -64,6 +66,7 @@ export function uniqueSourcesByDoc(sources: Source[]): UniqueSource[] {
       source: src.source,
       sections: section ? [section] : [],
       downloadable: true,
+      reportType: src.report_type,
     })
   })
   return [...byId.values(), ...withoutId]

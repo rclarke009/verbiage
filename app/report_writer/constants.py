@@ -309,6 +309,13 @@ def corpus_title_terms_for(type_id: str) -> tuple[str, ...]:
     return report_type_def(type_id).corpus_title_terms
 
 
+def report_type_label(type_id: str | None) -> str:
+    """Human label for a stored report type. Empty when unknown or unset."""
+    if type_id in REPORT_TYPES:
+        return REPORT_TYPES[type_id].label  # type: ignore[index]
+    return ""
+
+
 def vocabulary_contract() -> str:
     return _VOCABULARY_CONTRACT
 

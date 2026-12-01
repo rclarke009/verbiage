@@ -2,8 +2,8 @@
 
 Mirrors the /ask retrieve path:
     normalize_retrieval_query -> embed (cached) -> _retrieve_for_ask
-with an explicit ``candidate_k`` so the first-pass pool is production-rerank width
-even when the cross-encoder is not loaded.
+with an explicit ``candidate_k`` so the first-pass pool is the unlocked Search
+width (``max(top_k * 8, 40)``) even when the cross-encoder is not loaded.
 
 nearby_storm questions use the structured geo path; there is no RRF pool to widen.
 """
@@ -28,7 +28,7 @@ except ImportError:  # pragma: no cover - pytest path-based import
     from runner import load_gold_questions
 
 DEFAULT_TOP_K = 3
-POOL_K = max(DEFAULT_TOP_K * 4, 20)
+POOL_K = max(DEFAULT_TOP_K * 8, 40)
 ABLATION_MODES = ("auto", "vector", "lexical", "hybrid")
 
 

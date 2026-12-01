@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState, type CSSProperties } from 'react'
 import type { Source } from '../../types'
 import { downloadCitedSources } from '../../api/documents'
 import { downloadableDocIds, uniqueSourcesByDoc } from '../../lib/uniqueSources'
+import { reportTypeLabel } from '../../lib/reportType'
 
 interface Props {
   sources: Source[]
@@ -131,6 +132,7 @@ export function SourceList({ sources, chunksUsed, canDownload = false }: Props) 
           )}
           {unique.map((src, i) => {
             const subtitle = src.sections.join(' · ')
+            const typeLabel = reportTypeLabel(src.reportType)
             return (
               <div
                 key={src.docId}
@@ -159,6 +161,9 @@ export function SourceList({ sources, chunksUsed, canDownload = false }: Props) 
                 <div>
                   <span>
                     📄 <strong>{src.filename}</strong>
+                    {typeLabel && (
+                      <span style={{ color: 'var(--app-text-muted)' }}> · {typeLabel}</span>
+                    )}
                   </span>
                   {subtitle && (
                     <span style={{ color: 'var(--app-text-muted)' }}> — {subtitle}</span>

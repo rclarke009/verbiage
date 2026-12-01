@@ -12,6 +12,18 @@ export async function listDocuments(): Promise<DocumentsListResponse> {
   return res.json() as Promise<DocumentsListResponse>
 }
 
+export async function updateDocumentReportType(
+  docId: string,
+  reportType: string | null,
+): Promise<void> {
+  const res = await apiFetch(`/documents/${encodeURIComponent(docId)}/report-type`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ report_type: reportType }),
+  })
+  if (!res.ok) throw new Error(await readErrorDetail(res))
+}
+
 export async function deleteDocument(docId: string): Promise<void> {
   const res = await apiFetch(`/documents/${encodeURIComponent(docId)}`, { method: 'DELETE' })
   if (!res.ok) throw new Error(await readErrorDetail(res))

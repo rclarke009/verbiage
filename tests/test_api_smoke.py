@@ -76,6 +76,7 @@ def test_get_documents_returns_list_shape():
             "file.pdf",
             "emb",
             {"chunk_size": 1200},
+            None,
         ),
     ]
     client = api_client()
@@ -91,6 +92,7 @@ def test_get_documents_returns_list_shape():
     assert doc["doc_id"] == "doc-1"
     assert doc["num_chunks"] == 3
     assert doc["title"] == "Title"
+    assert doc["report_type"] is None
 
 
 def test_delete_document_not_found():
@@ -117,6 +119,26 @@ def test_delete_document_ok():
 
     assert resp.status_code == 200
     assert resp.json() == {"ok": True}
+
+
+def test_patch_document_report_type_pins_manual():
+    client = api_client()
+    try:
+        with patch.object(main, "with_db_conn_retry_sync", side_effect=run_sync_db_fn):
+            with patch.object(main, "doc_exist", return_value=True):
+                with patch.object(main, "update_document_report_type") as update:
+                    resp = client.patch(
+                        "/documents/doc-1/report-type",
+                        json={"report_type": "roof"},
+                    )
+    finally:
+        clear_api_overrides()
+
+    assert resp.status_code == 200
+    assert resp.json()["report_type"] == "roof"
+    assert resp.json()["report_type_source"] == "manual"
+    update.assert_called_once()
+    assert update.call_args.args[1:] == ("doc-1", "roof", "manual")
 
 
 def test_similar_titles_empty_proposed():

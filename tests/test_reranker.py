@@ -5,7 +5,7 @@ All tests stub the cross-encoder so no ~100MB model is loaded. The reranking pat
 was previously untested; these lock down the invariants that matter:
   - lazy model load happens exactly once,
   - the RetrievedChunk<->dict adapter round-trips,
-  - _retrieve_for_ask widens the candidate pool only when a reranker is present,
+  - _retrieve_for_ask widens a doc-locked pool only when a reranker is present,
   - the cosine relevance gate runs BEFORE reranking (a weak retrieval still refuses
     and the reranker is never invoked),
   - lexical results (no cosine, never gated) are still reranked.
@@ -24,7 +24,7 @@ from app.reranker import Reranker
 def _rc(chunk_id: str, score: float, content: str | None = None) -> RetrievedChunk:
     return RetrievedChunk(
         chunk_id=chunk_id,
-        doc_id="d",
+        doc_id=chunk_id,
         score=score,
         content_snippet=content if content is not None else f"content-{chunk_id}",
     )
@@ -141,11 +141,12 @@ def _spy(calls: dict, key: str, result):
 
 
 def test_retrieve_for_ask_no_reranker_uses_topk_pool(monkeypatch):
+    """A single-document search does not widen the pool when the reranker is off."""
     calls: dict = {}
     monkeypatch.setattr(main, "retrieve_top_k", _spy(calls, "vector", [_rc("v", 0.9)]))
     monkeypatch.setattr(main, "record_retrieval_scores", lambda *a, **k: None)
 
-    req = AskRequest(question="q", retrieval_mode="vector", top_k=5)
+    req = AskRequest(question="q", retrieval_mode="vector", top_k=5, doc_id="only")
     out = asyncio.run(main._retrieve_for_ask(None, req, [0.0], "model", "sync", None))
 
     assert calls["vector"][2] == 5  # 3rd positional arg is the pool size -> no widening
@@ -180,7 +181,7 @@ def test_retrieve_for_ask_widens_pool_and_reranks_vector(monkeypatch):
     req = AskRequest(question="q", retrieval_mode="vector", top_k=5)
     out = asyncio.run(main._retrieve_for_ask(None, req, [0.0], "model", "sync", fake))
 
-    assert calls["vector"][2] == 20  # max(top_k*4, 20) == 20
+    assert calls["vector"][2] == 40  # max(top_k*8, 40) == 40
     assert fake.calls == 1
     assert len(out.chunks) == 5  # reranked pool trimmed back to top_k
     assert [c.chunk_id for c in out.pool_chunks] == [str(i) for i in range(20)]
@@ -212,7 +213,7 @@ def test_retrieve_for_ask_lexical_is_reranked(monkeypatch):
     req = AskRequest(question="some exact phrase", retrieval_mode="lexical", top_k=2)
     out = asyncio.run(main._retrieve_for_ask(None, req, [0.0], "model", "sync", fake))
 
-    assert calls["lexical"][2] == 20  # lexical pool widened too (no cosine, never gated)
+    assert calls["lexical"][2] == 40  # unlocked lexical pool is max(top_k*8, 40)
     assert fake.calls == 1
     # reversed [l3, l2, l1] trimmed to 2 -> [l3, l2]
     assert [c.chunk_id for c in out.chunks] == ["l3", "l2"]

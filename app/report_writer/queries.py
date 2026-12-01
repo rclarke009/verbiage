@@ -667,6 +667,7 @@ def chunks_to_dicts(chunks) -> list[dict]:
             "source": c.source,
             "source_url": c.source_url,
             "section_label": c.section_label,
+            "report_type": c.report_type,
         }
         for c in chunks
     ]

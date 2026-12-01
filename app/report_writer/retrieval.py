@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 
 from app.models import RetrievedChunk
-from app.report_writer.constants import corpus_title_terms_for
 from app.retrieval import (
     FusedHit,
     lexical_query_text,
@@ -17,30 +16,6 @@ from app.retrieval import (
 )
 
 MIN_FILTERED_CHUNKS = 3
-
-
-def _title_matches(chunk: RetrievedChunk, terms: tuple[str, ...]) -> bool:
-    title = (chunk.document_title or "").lower()
-    if title and any(term in title for term in terms):
-        return True
-    content = (chunk.content_snippet or "").lower()
-    return any(term in content for term in terms)
-
-
-def filter_chunks_for_report_type(
-    chunks: list[RetrievedChunk],
-    type_id: str,
-    *,
-    min_keep: int = MIN_FILTERED_CHUNKS,
-) -> list[RetrievedChunk]:
-    """Prefer chunks from documents matching this report type; fall back if too few hits."""
-    terms = tuple(t.lower() for t in corpus_title_terms_for(type_id))
-    if not terms or not chunks:
-        return chunks
-    matched = [c for c in chunks if _title_matches(c, terms)]
-    if len(matched) >= min_keep:
-        return matched
-    return chunks
 
 
 async def _rerank_chunks(
@@ -68,38 +43,82 @@ async def retrieve_similar_chunks(
     top_k: int = 8,
     report_type: str | None = None,
 ) -> tuple[list[RetrievedChunk], float | None]:
-    """Retrieve candidates; return (chunks, best_cosine) for the gate node."""
+    """Retrieve candidates; return (chunks, best_cosine) for the gate node.
+
+    When report_type is set, both retrievers are filtered to that type before
+    the top-k limit. If fewer than MIN_FILTERED_CHUNKS come back, untyped
+    documents are appended. Other report types are never pulled in. best_cosine
+    is the best cosine in that same pool, so a neighbor of another type cannot
+    pass the gate.
+    """
     pool_k = max(top_k * 4, 20) if reranker is not None else top_k
-    best_cosine: float | None = None
     retrieval_q = normalize_retrieval_query(query)
 
-    def _hybrid() -> tuple[list[RetrievedChunk], float | None]:
-        nonlocal best_cosine
-        fused: list[FusedHit] = retrieve_top_k_hybrid(
-            conn, query_vec, lexical_query_text(retrieval_q), pool_k, None,
-            embedding_model=embedding_model,
-        )
-        cosines = [h.cosine_score for h in fused if h.cosine_score is not None]
-        best_cosine = max(cosines) if cosines else None
-        return [h.chunk for h in fused], best_cosine
-
-    def _run_retrieval() -> tuple[list[RetrievedChunk], float | None]:
+    def _run_retrieval(
+        type_filter: str | None,
+        *,
+        untyped_only: bool = False,
+    ) -> tuple[list[RetrievedChunk], float | None]:
         mode = resolve_auto_mode(retrieval_q)
+
+        def _hybrid() -> tuple[list[RetrievedChunk], float | None]:
+            fused: list[FusedHit] = retrieve_top_k_hybrid(
+                conn,
+                query_vec,
+                lexical_query_text(retrieval_q),
+                pool_k,
+                None,
+                embedding_model=embedding_model,
+                report_type=type_filter,
+                untyped_only=untyped_only,
+            )
+            cosines = [h.cosine_score for h in fused if h.cosine_score is not None]
+            best = max(cosines) if cosines else None
+            return [h.chunk for h in fused], best
+
         if mode == "hybrid":
             return _hybrid()
         if mode == "lexical":
             candidates = retrieve_top_k_lexical(
-                conn, lexical_query_text(retrieval_q), pool_k, None,
+                conn,
+                lexical_query_text(retrieval_q),
+                pool_k,
+                None,
+                report_type=type_filter,
+                untyped_only=untyped_only,
             )
             if not candidates:
                 return _hybrid()
             return candidates, None
-        candidates = retrieve_top_k(conn, query_vec, pool_k, None, embedding_model=embedding_model)
+        candidates = retrieve_top_k(
+            conn,
+            query_vec,
+            pool_k,
+            None,
+            embedding_model=embedding_model,
+            report_type=type_filter,
+            untyped_only=untyped_only,
+        )
         scores = [c.score for c in candidates]
         return candidates, (max(scores) if scores else None)
 
-    candidates, best_cosine = await asyncio.to_thread(_run_retrieval)
+    candidates, best_cosine = await asyncio.to_thread(
+        _run_retrieval, report_type, untyped_only=False
+    )
     ranked = await _rerank_chunks(query, candidates, top_k, reranker)
-    if report_type:
-        ranked = filter_chunks_for_report_type(ranked, report_type)
+    if report_type and len(ranked) < MIN_FILTERED_CHUNKS:
+        extra, extra_cosine = await asyncio.to_thread(
+            _run_retrieval, None, untyped_only=True
+        )
+        extra_ranked = await _rerank_chunks(query, extra, top_k, reranker)
+        seen = {c.chunk_id for c in ranked}
+        for chunk in extra_ranked:
+            if chunk.chunk_id in seen:
+                continue
+            ranked.append(chunk)
+            seen.add(chunk.chunk_id)
+            if len(ranked) >= top_k:
+                break
+        cosines = [score for score in (best_cosine, extra_cosine) if score is not None]
+        best_cosine = max(cosines) if cosines else None
     return ranked, best_cosine

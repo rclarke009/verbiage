@@ -8,6 +8,7 @@ export interface Source {
   source?: string
   page?: number
   section?: string
+  report_type?: string | null
 }
 
 export interface Message {
@@ -53,6 +54,7 @@ export interface RetrievedChunk {
   document_title: string | null
   source: string | null
   source_url?: string | null
+  report_type?: string | null
 }
 
 export interface AskResponseJson {
@@ -74,6 +76,7 @@ export interface DocumentSummary {
   source_modified_at?: number | null
   num_chunks: number
   snippet?: string | null
+  report_type?: string | null
 }
 
 export interface DocumentsListResponse {
@@ -168,6 +171,7 @@ export interface ReportWriterSource {
   snippet?: string
   document_title?: string | null
   source_url?: string | null
+  report_type?: string | null
 }
 
 export interface SectionContent {

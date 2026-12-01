@@ -4,12 +4,18 @@ from __future__ import annotations
 
 import re
 
+from app.report_writer.constants import corpus_title_terms_for
 from app.storms.florida_storms import FLORIDA_STORMS, FloridaStorm
 
+# Window test before roof before engineering: the longer, more specific header wins
+# when the line itself is a report title.
 _REPORT_HEADER = re.compile(
-    r"^engineering report\s*[-–—]\s*(.+)$",
+    r"^(?:window test report|roof report|engineering report)\s*[-–—]\s*(.+)$",
     re.IGNORECASE | re.MULTILINE,
 )
+
+_HEADER_LINE_LIMIT = 40
+_CLASSIFY_ORDER = ("window_test", "roof", "engineering")
 
 _ADDRESS_LABEL = re.compile(
     r"^Address:\s*(.*)$",
@@ -128,6 +134,44 @@ def _extract_fl_street_zip_fallback(text: str, title: str | None = None) -> str 
         if match:
             return _normalize_address(match.group(1))
     return None
+
+
+def _match_report_type(blob: str) -> str | None:
+    """First corpus title term hit, in window-test, roof, engineering order."""
+    lowered = blob.lower()
+    if not lowered.strip():
+        return None
+    for type_id in _CLASSIFY_ORDER:
+        for term in corpus_title_terms_for(type_id):
+            if term.lower() in lowered:
+                return type_id
+    return None
+
+
+def classify_report_type(text: str, title: str | None = None) -> str | None:
+    """Classify a document from its title and first page.
+
+    A type named in the title wins, then the first non-empty line, then the
+    first page. A body that mentions a roof, a brittle test, or ASTM E1105
+    does not retype a document whose title is already an engineering report.
+    No match stays None.
+    """
+    if title and title.strip():
+        matched = _match_report_type(title)
+        if matched:
+            return matched
+    lines = text.splitlines() if text else []
+    first = ""
+    for line in lines:
+        if line.strip():
+            first = line.strip()
+            break
+    if first:
+        matched = _match_report_type(first)
+        if matched:
+            return matched
+    head = "\n".join(lines[:_HEADER_LINE_LIMIT])
+    return _match_report_type(head)
 
 
 def extract_address(text: str, title: str | None = None) -> str | None:

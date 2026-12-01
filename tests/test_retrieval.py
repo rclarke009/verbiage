@@ -14,7 +14,7 @@ _ABOVE_GATE = RAG_MIN_RELEVANCE_SCORE + 0.1
 
 
 def _rc(chunk_id: str, score: float) -> RetrievedChunk:
-    return RetrievedChunk(chunk_id=chunk_id, doc_id="d", score=score, content_snippet="c")
+    return RetrievedChunk(chunk_id=chunk_id, doc_id=chunk_id, score=score, content_snippet="c")
 
 
 # --- Tier 1: _rrf_fuse (pure, deterministic) -------------------------------
@@ -290,8 +290,9 @@ def test_fluffy_hail_ask_normalizes_to_lexical_auto_mode(fluffy):
 def test_retrieve_for_ask_lexical_searches_extracted_phrase(monkeypatch):
     captured: dict[str, object] = {}
 
-    def fake_lexical(conn, query_text, top_k, doc_id=None):
+    def fake_lexical(conn, query_text, top_k, doc_id=None, report_type=None, untyped_only=False):
         captured["text"] = query_text
+        captured["report_type"] = report_type
         return [_rc("l", 0.05)]
 
     monkeypatch.setattr(main, "retrieve_top_k_lexical", fake_lexical)

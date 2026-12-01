@@ -4,6 +4,7 @@ import {
   deleteDocument,
   listDocuments,
   summarizeDocuments,
+  updateDocumentReportType,
 } from '../../api/documents'
 import type { DocumentsListResponse } from '../../types'
 import { StatsBar } from './StatsBar'
@@ -27,6 +28,7 @@ function filterDocs(
 export function DocumentsTab() {
   const [search, setSearch] = useState('')
   const [deleting, setDeleting] = useState<string | null>(null)
+  const [updatingType, setUpdatingType] = useState<string | null>(null)
   const queryClient = useQueryClient()
 
   const { data, isLoading: docsLoading } = useQuery({
@@ -37,6 +39,16 @@ export function DocumentsTab() {
   const rows = data?.documents ?? []
   const filtered = useMemo(() => filterDocs(rows, search), [rows, search])
   const stats = useMemo(() => summarizeDocuments(rows), [rows])
+
+  const typeMutation = useMutation({
+    mutationFn: ({ docId, reportType }: { docId: string; reportType: string | null }) =>
+      updateDocumentReportType(docId, reportType),
+    onMutate: ({ docId }) => setUpdatingType(docId),
+    onSettled: () => {
+      setUpdatingType(null)
+      queryClient.invalidateQueries({ queryKey: ['documents'] })
+    },
+  })
 
   const deleteMutation = useMutation({
     mutationFn: (docId: string) => deleteDocument(docId),
@@ -83,6 +95,8 @@ export function DocumentsTab() {
           documents={filtered}
           onDelete={id => deleteMutation.mutate(id)}
           deleting={deleting}
+          updatingType={updatingType}
+          onReportTypeChange={(docId, reportType) => typeMutation.mutate({ docId, reportType })}
         />
       )}
     </div>

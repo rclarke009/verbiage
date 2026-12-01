@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from app.models import RetrievedChunk
@@ -16,7 +17,8 @@ from app.report_writer.prompts import (
     build_section_retrieval_query,
     build_validate_prompt,
 )
-from app.report_writer.retrieval import filter_chunks_for_report_type
+from app.report_writer.retrieval import retrieve_similar_chunks
+from app.retrieval import FusedHit
 
 
 def test_section_retrieval_query_includes_section_terms():
@@ -60,54 +62,68 @@ def test_validate_prompt_checks_terminology():
     assert any("brittle" in rule.lower() for rule in terminology_rules_for("roof"))
 
 
-def test_filter_chunks_for_report_type_prefers_matching_titles():
-    chunks = [
-        RetrievedChunk(
-            chunk_id="1",
-            doc_id="d1",
-            score=0.9,
-            content_snippet="engineering structural assessment",
-            document_title="Engineering Storm Report",
-        ),
-        RetrievedChunk(
-            chunk_id="2",
-            doc_id="d2",
-            score=0.8,
-            content_snippet="brittle test failed replacement",
-            document_title="Roof Report - Smith",
-        ),
-        RetrievedChunk(
-            chunk_id="3",
-            doc_id="d3",
-            score=0.7,
-            content_snippet="roof inspection conclusion",
-            document_title="Roof Inspection 2023",
-        ),
-        RetrievedChunk(
-            chunk_id="4",
-            doc_id="d4",
-            score=0.6,
-            content_snippet="conclusion wind damage",
-            document_title="Roof Report 2024",
-        ),
-    ]
-    filtered = filter_chunks_for_report_type(chunks, "roof")
-    titles = [c.document_title for c in filtered]
-    assert all("roof" in (t or "").lower() for t in titles)
-    assert "Engineering Storm Report" not in titles
+def _chunk(chunk_id: str, report_type: str | None) -> RetrievedChunk:
+    return RetrievedChunk(
+        chunk_id=chunk_id,
+        doc_id=chunk_id,
+        score=0.01,
+        content_snippet=f"{report_type or 'untyped'} passage",
+        document_title=chunk_id,
+        report_type=report_type,
+    )
 
 
-def test_filter_chunks_falls_back_when_too_few_matches():
-    chunks = [
-        RetrievedChunk(
-            chunk_id="1",
-            doc_id="d1",
-            score=0.9,
-            content_snippet="generic storm damage",
-            document_title="Storm Report",
-        ),
-    ]
-    assert filter_chunks_for_report_type(chunks, "roof") == chunks
+def test_retrieve_similar_chunks_filters_by_report_type_before_topk():
+    calls: list[dict] = []
+    roofs = [_chunk(f"roof-{i}", "roof") for i in range(3)]
+
+    def fake_hybrid(conn, query_vec, query_text, top_k, doc_id=None, embedding_model=None, report_type=None, untyped_only=False, **kwargs):
+        calls.append({"report_type": report_type, "untyped_only": untyped_only})
+        assert report_type == "roof"
+        assert untyped_only is False
+        return [FusedHit(chunk=c, rrf_score=0.02, cosine_score=0.41) for c in roofs]
+
+    query = "describe brittle test failure on the north slope after the wind storm"
+    with patch("app.report_writer.retrieval.retrieve_top_k_hybrid", fake_hybrid):
+        chunks, cosine = asyncio.run(
+            retrieve_similar_chunks(
+                MagicMock(),
+                query,
+                query_vec=[0.1],
+                embedding_model="m",
+                reranker=None,
+                report_type="roof",
+            )
+        )
+
+    assert cosine == 0.41
+    assert [c.report_type for c in chunks] == ["roof", "roof", "roof"]
+    assert calls == [{"report_type": "roof", "untyped_only": False}]
+
+
+def test_thin_typed_pool_adds_only_untyped_and_scores_that_pool():
+    def fake_hybrid(conn, query_vec, query_text, top_k, doc_id=None, embedding_model=None, report_type=None, untyped_only=False, **kwargs):
+        if report_type == "roof" and not untyped_only:
+            return [FusedHit(chunk=_chunk("roof-1", "roof"), rrf_score=0.02, cosine_score=0.3)]
+        if untyped_only:
+            return [FusedHit(chunk=_chunk("plain-1", None), rrf_score=0.02, cosine_score=0.62)]
+        raise AssertionError(f"unexpected retrieval report_type={report_type} untyped_only={untyped_only}")
+
+    query = "describe brittle test failure on the north slope after the wind storm"
+    with patch("app.report_writer.retrieval.retrieve_top_k_hybrid", fake_hybrid):
+        chunks, cosine = asyncio.run(
+            retrieve_similar_chunks(
+                MagicMock(),
+                query,
+                query_vec=[0.1],
+                embedding_model="m",
+                reranker=None,
+                report_type="roof",
+            )
+        )
+
+    assert [c.chunk_id for c in chunks] == ["roof-1", "plain-1"]
+    assert cosine == 0.62
 
 
 def test_section_retrieval_extra_for_roof_conclusion():

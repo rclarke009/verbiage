@@ -30,7 +30,9 @@ from app.db import (
     create_db_pool,
     create_ingest_batch,
     delete_document as remove_document_from_db,
+    doc_exist,
     email_in_signup_allowlist,
+    get_document_addresses,
     get_document_file_fields,
     get_document_full_text,
     get_document_index_by_doc_ids,
@@ -41,6 +43,7 @@ from app.db import (
     is_connection_error,
     list_documents,
     list_doc_title_pairs,
+    update_document_report_type,
 )
 from app.models import (
     AskRequest,
@@ -49,6 +52,7 @@ from app.models import (
     RetrievalDebug,
     RetrievedChunk,
     ChunkingOptions,
+    DocumentReportTypeUpdate,
     DocumentSummary,
     DocumentZipRequest,
     DocumentsListResponse,
@@ -66,6 +70,7 @@ from app.models import (
     SignupResponse,
 )
 from app.corrective import is_soft_refuse, rewrite_query_for_retry
+from app.report_writer.constants import report_type_label
 from app.rate_limit import TokenBucket
 from app.indexing import index_document, reindex_document
 from app.embeddings import HttpEmbedder
@@ -103,6 +108,7 @@ from app.drive_client import (
     build_drive_folder_context,
 )
 from app.pdf_extract import extract_text_from_pdf, sanitize_doc_id_from_filename
+from app.property_diversity import keep_best_passage_per_property
 from app.auth import get_ask_user, get_current_user
 from app.demo import (
     DEMO_GUEST_USER_ID,
@@ -1035,6 +1041,19 @@ async def cancel_ingest_batch_route(
     return BatchCancelResponse(cancelled_jobs=cancelled_jobs)
 
 
+def _ask_context_block(chunk: RetrievedChunk) -> str:
+    """One context block, including the source report type when the document has one."""
+    title = (chunk.document_title or "").strip() or chunk.doc_id
+    link = (chunk.source_url or "").strip()
+    link_line = f"Link: {link}\n" if link else ""
+    label = report_type_label(chunk.report_type)
+    type_line = f"Report type: {label}\n" if label else ""
+    return (
+        f"[doc_id={chunk.doc_id} title={title!r} chunk_id={chunk.chunk_id}]\n"
+        f"{type_line}{link_line}{chunk.content_snippet}\n"
+    )
+
+
 def _ask_prompt_from_chunks(question: str, top_chunks: list[RetrievedChunk]) -> str | None:
     """Build LLM user prompt from retrieved chunks. None when there are no chunks."""
     MAX_CONTEXT_CHARS = 8000
@@ -1043,13 +1062,7 @@ def _ask_prompt_from_chunks(question: str, top_chunks: list[RetrievedChunk]) -> 
     context_parts = []
     total_len = 0
     for c in top_chunks:
-        title = (c.document_title or "").strip() or c.doc_id
-        link = (c.source_url or "").strip()
-        link_line = f"Link: {link}\n" if link else ""
-        block = (
-            f"[doc_id={c.doc_id} title={title!r} chunk_id={c.chunk_id}]\n"
-            f"{link_line}{c.content_snippet}\n"
-        )
+        block = _ask_context_block(c)
         if total_len + len(block) > MAX_CONTEXT_CHARS:
             break
         context_parts.append(block)
@@ -1057,7 +1070,7 @@ def _ask_prompt_from_chunks(question: str, top_chunks: list[RetrievedChunk]) -> 
 
     context_str = "\n".join(context_parts) if context_parts else "(No relevant context found.)"
     return (
-        "You help reuse text from past engineering reports. Using only the context below, "
+        "You help reuse text from past storm-damage reports. Using only the context below, "
         "quote any passages that are relevant to the question. "
         "Only cite a report when its text itself supports the asked topic; do not include "
         "reports that omit the topic and then claim they are associated, related, or "
@@ -1147,18 +1160,25 @@ async def _retrieve_for_ask(
     the existing zero-chunk path in _ask_prompt_from_chunks turns it into a refusal.
     Pure lexical lookups have no cosine and are never gated.
 
-    ``candidate_k`` overrides first-pass pool size. When omitted, the pool widens to
-    ``max(top_k * 4, 20)`` only if a reranker is present; otherwise it stays ``top_k``.
-    Eval passes an explicit pool width so recall@pool can be scored without loading
-    the cross-encoder. ``pool_chunks`` on the outcome is the pre-rerank / pre-slice list.
+    ``candidate_k`` overrides first-pass pool size. When omitted, a search locked to
+    one ``doc_id`` widens to ``max(top_k * 4, 20)`` only if a reranker is present;
+    otherwise that pool stays ``top_k`` and several passages from the one report are
+    kept. An unlocked search always reads ``max(top_k * 8, 40)`` so copies of the
+    same property can be dropped after ranking. The reranker, when it is on, ranks
+    that wider pool; trimming to ``top_k`` first would keep the duplicates. Eval
+    passes an explicit pool width so recall@pool can be scored without loading the
+    cross-encoder. ``pool_chunks`` on the outcome is the pre-rerank / pre-slice list.
     """
     rerank_ms: float | None = None
     with rag_phase_span("retrieve", endpoint=rag_endpoint) as retrieve_span:
         top_k = ask_request.top_k
+        doc_locked = bool((ask_request.doc_id or "").strip())
         if candidate_k is not None:
             pool_k = candidate_k
-        else:
+        elif doc_locked:
             pool_k = max(top_k * 4, 20) if reranker is not None else top_k
+        else:
+            pool_k = max(top_k * 8, 40)
         auto_routed = ask_request.retrieval_mode == "auto"
         resolved_mode = ask_request.retrieval_mode
         gate_blocked = False
@@ -1177,6 +1197,7 @@ async def _retrieve_for_ask(
             fused = retrieve_top_k_hybrid(
                 conn, query_vec, lexical_query_text(ask_request.question), pool_k,
                 ask_request.doc_id, embedding_model=embedding_model,
+                report_type=ask_request.report_type,
             )
             cosine_scores = [h.cosine_score for h in fused if h.cosine_score is not None]
             record_hybrid_scores(
@@ -1201,6 +1222,7 @@ async def _retrieve_for_ask(
             if mode == "lexical":
                 candidates = retrieve_top_k_lexical(
                     conn, lexical_query_text(ask_request.question), pool_k, ask_request.doc_id,
+                    report_type=ask_request.report_type,
                 )
                 if not candidates and auto_routed:
                     return _hybrid()
@@ -1208,6 +1230,7 @@ async def _retrieve_for_ask(
                 return candidates
             candidates = retrieve_top_k(
                 conn, query_vec, pool_k, ask_request.doc_id, embedding_model=embedding_model,
+                report_type=ask_request.report_type,
             )
             record_retrieval_scores(rag_endpoint, [c.score for c in candidates])
             _note_cosine([c.score for c in candidates])
@@ -1236,17 +1259,32 @@ async def _retrieve_for_ask(
                 pool_chunks=list(candidates),
             )
 
+        # Rank the whole pool before the property filter. Slicing to top_k first
+        # would leave duplicate copies of the best job and drop the other streets.
+        rank_limit = top_k if doc_locked else len(candidates)
+
+        async def _rank() -> list[RetrievedChunk]:
+            return await _rerank_chunks(
+                ask_request.question, candidates, rank_limit, reranker,
+            )
+
         if candidates and reranker is not None and len(candidates) > 1:
             with rag_phase_span("rerank", endpoint=rag_endpoint) as rerank_span:
                 t_rerank = time.perf_counter()
-                ranked = await _rerank_chunks(
-                    ask_request.question, candidates, top_k, reranker,
-                )
+                ranked = await _rank()
                 rerank_ms = (time.perf_counter() - t_rerank) * 1000.0
                 if rerank_span is not None:
                     rerank_span.set_attribute("rag.chunk_count", len(ranked))
-                return _outcome(ranked)
-        ranked = await _rerank_chunks(ask_request.question, candidates, top_k, reranker)
+        else:
+            ranked = await _rank()
+
+        if not doc_locked:
+            addresses: dict[str, str | None] = {}
+            if conn is not None and ranked:
+                addresses = await asyncio.to_thread(
+                    get_document_addresses, conn, [c.doc_id for c in ranked],
+                )
+            ranked = keep_best_passage_per_property(ranked, addresses, top_k)
         return _outcome(ranked)
 
 
@@ -1267,6 +1305,7 @@ def _sources_payload_for_sse(top_chunks: list[RetrievedChunk]) -> list[dict]:
                 "source_type": kind,
                 "page": 0,
                 "section": c.section_label or c.chunk_id or "",
+                "report_type": c.report_type or "",
             }
         )
     return payload
@@ -1630,6 +1669,7 @@ def get_documents(
                     source_filename=r[8],
                     embedding_model=r[9],
                     chunking_config=r[10],
+                    report_type=r[11],
                 )
                 for r in rows
             ]
@@ -1764,6 +1804,30 @@ async def reindex_document_endpoint(
         return result
 
     return await with_db_conn_retry(request, do_reindex)
+
+
+@app.patch("/documents/{doc_id}/report-type")
+def update_document_report_type_route(
+    doc_id: str,
+    body: DocumentReportTypeUpdate,
+    request: Request,
+    user_id: str = Depends(get_current_user),
+    _demo: None = Depends(block_in_demo),
+):
+    """Pin a document's report type. Reindex will not overwrite a manual value."""
+
+    def do_update(conn):
+        if not doc_exist(conn, doc_id):
+            raise HTTPException(status_code=404, detail="Document not found")
+        update_document_report_type(conn, doc_id, body.report_type, "manual")
+        conn.commit()
+        return {
+            "doc_id": doc_id,
+            "report_type": body.report_type,
+            "report_type_source": "manual",
+        }
+
+    return with_db_conn_retry_sync(request, do_update)
 
 
 @app.delete("/documents/{doc_id}")

@@ -20,7 +20,7 @@ import yaml
 from app import llm_client
 from app.ask_router import resolve_ask_route, retrieve_nearby_storm_chunks
 from app.corrective import is_soft_refuse, rewrite_query_for_retry
-from app.main import _ask_prompt_from_chunks, _retrieve_for_ask
+from app.main import _ask_context_block, _ask_prompt_from_chunks, _retrieve_for_ask
 from app.models import AskRequest, ClaimContext, RetrievedChunk
 from app.retrieval import normalize_retrieval_query
 
@@ -55,12 +55,7 @@ def _included_blocks(top_chunks: list[RetrievedChunk]) -> list[str]:
     total = 0
     for c in top_chunks:
         title = (c.document_title or "").strip() or c.doc_id
-        link = (c.source_url or "").strip()
-        link_line = f"Link: {link}\n" if link else ""
-        block = (
-            f"[doc_id={c.doc_id} title={title!r} chunk_id={c.chunk_id}]\n"
-            f"{link_line}{c.content_snippet}\n"
-        )
+        block = _ask_context_block(c)
         if total + len(block) > _MAX_CONTEXT_CHARS:
             break
         blocks.append(f"{title}\n{c.content_snippet}")
@@ -133,9 +128,10 @@ async def run_question(conn, q: dict, embedder: CachedEmbedder | None = None) ->
     retrieval_req = req.model_copy(update={"question": retrieval_q})
     vec = (await embedder.embed_many([retrieval_q]))[0]
 
-    # reranker=None: the faithfulness gate scores the un-reranked pipeline (pool_k == top_k,
-    # exactly the current retrieval) so the eval stays reproducible and never loads the
-    # ~100MB cross-encoder. Pass a Reranker() here instead to measure rerank impact.
+    # reranker=None: the faithfulness gate scores the un-reranked pipeline so the eval
+    # never loads the ~100MB cross-encoder. Unlocked search still reads the wide
+    # property-diversity pool and keeps one passage per property. Pass a Reranker()
+    # here instead to measure rerank impact.
     top_outcome = await _retrieve_for_ask(conn, retrieval_req, vec, embedder.model, "eval", None)
     top_chunks = top_outcome.chunks
 

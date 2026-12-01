@@ -238,9 +238,26 @@ def create_db(conn: PgConnection) -> None:
                 ) THEN
                     ALTER TABLE documents ADD COLUMN longitude DOUBLE PRECISION;
                 END IF;
+                IF NOT EXISTS (
+                    SELECT 1 FROM information_schema.columns
+                    WHERE table_schema = 'public' AND table_name = 'documents'
+                      AND column_name = 'report_type'
+                ) THEN
+                    ALTER TABLE documents ADD COLUMN report_type TEXT;
+                END IF;
+                IF NOT EXISTS (
+                    SELECT 1 FROM information_schema.columns
+                    WHERE table_schema = 'public' AND table_name = 'documents'
+                      AND column_name = 'report_type_source'
+                ) THEN
+                    ALTER TABLE documents ADD COLUMN report_type_source TEXT;
+                END IF;
             END $$;
         """)
         cur.execute("CREATE INDEX IF NOT EXISTS idx_documents_storm_id ON documents(storm_id);")
+        cur.execute(
+            "CREATE INDEX IF NOT EXISTS idx_documents_report_type ON documents(report_type);"
+        )
         cur.execute("""
             CREATE INDEX IF NOT EXISTS idx_documents_storm_geo
             ON documents(storm_id, latitude, longitude)
@@ -601,6 +618,24 @@ def get_document_geo_storm_fields(
         cur.close()
 
 
+def get_document_addresses(
+    conn: PgConnection, doc_ids: list[str]
+) -> dict[str, str | None]:
+    """Return doc_id -> stored property address. Omits ids that are not in the table."""
+    if not doc_ids:
+        return {}
+    unique = list(dict.fromkeys(doc_ids))
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            "SELECT doc_id, address FROM documents WHERE doc_id = ANY(%s)",
+            (unique,),
+        )
+        return {row[0]: row[1] for row in cur.fetchall()}
+    finally:
+        cur.close()
+
+
 def update_document_geo_storm_metadata(
     conn: PgConnection,
     doc_id: str,
@@ -629,6 +664,57 @@ def update_document_geo_storm_metadata(
         )
     finally:
         cur.close()
+
+
+def get_document_report_type_fields(
+    conn: PgConnection, doc_id: str
+) -> tuple[str | None, str | None]:
+    """Return (report_type, report_type_source) for a document."""
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            "SELECT report_type, report_type_source FROM documents WHERE doc_id = %s",
+            (doc_id,),
+        )
+        row = cur.fetchone()
+        if not row:
+            return None, None
+        return row[0], row[1]
+    finally:
+        cur.close()
+
+
+def update_document_report_type(
+    conn: PgConnection,
+    doc_id: str,
+    report_type: str | None,
+    report_type_source: str | None,
+) -> None:
+    """Persist report_type. Caller commits. source is 'auto' or 'manual'."""
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            """
+            UPDATE documents
+            SET report_type = %s, report_type_source = %s
+            WHERE doc_id = %s
+            """,
+            (report_type, report_type_source, doc_id),
+        )
+    finally:
+        cur.close()
+
+
+def _report_type_condition(
+    report_type: str | None,
+    untyped_only: bool,
+) -> tuple[str | None, list[Any]]:
+    """SQL predicate for a document report-type filter. Empty when unscoped."""
+    if untyped_only:
+        return "d.report_type IS NULL", []
+    if report_type:
+        return "d.report_type = %s", [report_type]
+    return None, []
 
 
 def retrieve_nearby_storm_docs(
@@ -817,12 +903,14 @@ def retrieve_top_k_pg(
     top_k: int,
     doc_id: str | None = None,
     embedding_model: str | None = None,
-) -> list[tuple[str, str, float, str, str | None, str | None, str | None, str | None]]:
-    """Postgres similarity search over the shared document library. Returns (chunk_id, doc_id, score, content, title, source, source_url, section_label). Uses <=> (cosine distance)."""
+    report_type: str | None = None,
+    untyped_only: bool = False,
+) -> list[tuple[str, str, float, str, str | None, str | None, str | None, str | None, str | None]]:
+    """Postgres similarity search over the shared document library. Returns (chunk_id, doc_id, score, content, title, source, source_url, section_label, report_type). Uses <=> (cosine distance)."""
     _ensure_pgvector(conn)
     sql = """
         SELECT c.chunk_id, c.doc_id, 1 - (e.embedding <=> %s::vector) AS score, c.content,
-               d.title, d.source, d.source_url, c.section_label
+               d.title, d.source, d.source_url, c.section_label, d.report_type
         FROM embeddings e
         JOIN chunks c ON e.chunk_id = c.chunk_id
         JOIN documents d ON d.doc_id = c.doc_id
@@ -835,6 +923,10 @@ def retrieve_top_k_pg(
     if doc_id is not None:
         conditions.append("c.doc_id = %s")
         params.append(doc_id)
+    type_sql, type_params = _report_type_condition(report_type, untyped_only)
+    if type_sql:
+        conditions.append(type_sql)
+        params.extend(type_params)
     if conditions:
         sql += " WHERE " + " AND ".join(conditions)
     sql += " ORDER BY e.embedding <=> %s::vector LIMIT %s"
@@ -851,12 +943,14 @@ def retrieve_top_k_lexical_pg(
     query_text: str,
     top_k: int,
     doc_id: str | None = None,
-) -> list[tuple[str, str, float, str, str | None, str | None, str | None, str | None]]:
-    """Postgres full-text (lexical) search over the shared document library. Returns (chunk_id, doc_id, score, content, title, source, source_url, section_label). Uses ts_rank over content_tsv."""
+    report_type: str | None = None,
+    untyped_only: bool = False,
+) -> list[tuple[str, str, float, str, str | None, str | None, str | None, str | None, str | None]]:
+    """Postgres full-text (lexical) search over the shared document library. Returns (chunk_id, doc_id, score, content, title, source, source_url, section_label, report_type). Uses ts_rank over content_tsv."""
     sql = """
         SELECT c.chunk_id, c.doc_id,
                ts_rank(c.content_tsv, websearch_to_tsquery('english', %s)) AS score,
-               c.content, d.title, d.source, d.source_url, c.section_label
+               c.content, d.title, d.source, d.source_url, c.section_label, d.report_type
         FROM chunks c
         JOIN documents d ON d.doc_id = c.doc_id
         WHERE c.content_tsv @@ websearch_to_tsquery('english', %s)
@@ -865,6 +959,10 @@ def retrieve_top_k_lexical_pg(
     if doc_id is not None:
         sql += " AND c.doc_id = %s"
         params.append(doc_id)
+    type_sql, type_params = _report_type_condition(report_type, untyped_only)
+    if type_sql:
+        sql += " AND " + type_sql
+        params.extend(type_params)
     sql += " ORDER BY score DESC LIMIT %s"
     params.append(top_k)
     cur = conn.cursor()
@@ -922,11 +1020,13 @@ def list_documents(
         str | None,
         str | None,
         dict | None,
+        str | None,
     ]
 ]:
     """
     Returns list of (doc_id, title, source, created_at, num_chunks, snippet,
-    source_modified_at, source_url, source_filename, embedding_model, chunking_config).
+    source_modified_at, source_url, source_filename, embedding_model, chunking_config,
+    report_type).
     Ordered by created_at desc (shared library — all documents).
     """
     sql = """
@@ -941,7 +1041,8 @@ def list_documents(
             d.source_url,
             d.source_filename,
             d.embedding_model,
-            d.chunking_config
+            d.chunking_config,
+            d.report_type
         FROM documents d
         ORDER BY d.created_at DESC
     """
@@ -962,6 +1063,7 @@ def list_documents(
             source_filename,
             embedding_model,
             chunking_config,
+            report_type,
         ) in rows:
             snippet = None
             if first_content:
@@ -985,6 +1087,7 @@ def list_documents(
                     source_filename,
                     embedding_model,
                     config_dict,
+                    report_type,
                 )
             )
         return result

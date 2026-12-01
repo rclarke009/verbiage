@@ -14,13 +14,15 @@ from app.db import (
     delete_chunks_for_doc,
     get_document_breadcrumb_fields,
     get_document_geo_storm_fields,
+    get_document_report_type_fields,
     get_valid_conn,
     insert_chunk,
     insert_embedding,
     update_document_geo_storm_metadata,
     update_document_indexing_metadata,
+    update_document_report_type,
 )
-from app.document_metadata import extract_document_metadata
+from app.document_metadata import classify_report_type, extract_document_metadata
 from app.geocode.nominatim import geocode_address
 from app.embedding_usage_estimate import embedding_metering
 from app.embeddings import HttpEmbedder
@@ -65,6 +67,15 @@ async def _refresh_document_geo_metadata(
         latitude=meta.get("latitude") if isinstance(meta.get("latitude"), (int, float)) else None,
         longitude=meta.get("longitude") if isinstance(meta.get("longitude"), (int, float)) else None,
     )
+    _current_type, type_source = get_document_report_type_fields(conn, doc_id)
+    if type_source != "manual":
+        classified = classify_report_type(text, title=title)
+        update_document_report_type(
+            conn,
+            doc_id,
+            classified,
+            "auto" if classified else None,
+        )
     return meta
 
 

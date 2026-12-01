@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from app.report_writer.constants import (
     REPORT_TYPE_KEY,
-    corpus_title_terms_for,
+    report_type_label,
     get_report_type,
     report_type_def,
     section_guidance_for,
@@ -118,9 +118,11 @@ def _context_block(chunks: list[dict]) -> str:
         link_line = f"Link: {link}\n" if link else ""
         section = (c.get("section_label") or "").strip()
         section_line = f"Section: {section}\n" if section else ""
+        type_label = report_type_label(c.get("report_type") if isinstance(c.get("report_type"), str) else None)
+        type_line = f"Report type: {type_label}\n" if type_label else ""
         block = (
             f"[doc_id={c.get('doc_id')} title={title!r} chunk_id={c.get('chunk_id')}]\n"
-            f"{link_line}{section_line}{c.get('content_snippet', '')}\n"
+            f"{type_line}{link_line}{section_line}{c.get('content_snippet', '')}\n"
         )
         if total + len(block) > MAX_CONTEXT_CHARS:
             break

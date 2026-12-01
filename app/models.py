@@ -96,6 +96,13 @@ class AskRequest(BaseModel):
         default=None,
         description="Anchor property and storm for nearby_storm queries",
     )
+    report_type: Literal["engineering", "roof", "window_test"] | None = Field(
+        default=None,
+        description=(
+            "When set, restrict retrieval to documents of this report type. "
+            "Omitted searches the whole library."
+        ),
+    )
 
 class RetrievedChunk(BaseModel):
     chunk_id: str = Field(..., description="chunk_id")
@@ -109,6 +116,10 @@ class RetrievedChunk(BaseModel):
         description="Resolved URL to open the full report (stored or derived for Google Drive)",
     )
     section_label: str | None = Field(default=None, description="Detected report section heading")
+    report_type: str | None = Field(
+        default=None,
+        description="Report type of the source document (engineering, roof, window_test)",
+    )
     distance_mi: float | None = Field(
         default=None,
         description="Distance in miles when returned by structured nearby-storm lookup",
@@ -228,6 +239,17 @@ class DocumentSummary(BaseModel):
     )
     num_chunks: int = Field(..., description="Number of chunks")
     snippet: str | None = Field(default=None, description="First ~250 chars of first chunk")
+    report_type: str | None = Field(
+        default=None,
+        description="Classified report type (engineering, roof, window_test), if known",
+    )
+
+
+class DocumentReportTypeUpdate(BaseModel):
+    report_type: Literal["engineering", "roof", "window_test"] | None = Field(
+        default=None,
+        description="Set the document report type. Null clears it and pins the document as untyped.",
+    )
 
 
 class ReindexRequest(BaseModel):

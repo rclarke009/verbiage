@@ -143,6 +143,26 @@ describe('useReportSearch', () => {
     expect(result.current.results[0].corpus).toBe('live')
   })
 
+  it('sends report_type only when a type filter is set', async () => {
+    const fetchMock = mockFetch(sseResponse(['event: token\ndata: {"token": "ok"}\n\n']))
+
+    const filtered = renderHook(() => useReportSearch(3, 'auto', null, 'roof'))
+    await act(async () => {
+      await filtered.result.current.search('brittle test')
+    })
+    const filteredBody = JSON.parse((fetchMock.mock.calls[0][1] as RequestInit).body as string)
+    expect(filteredBody.report_type).toBe('roof')
+
+    fetchMock.mockClear()
+    const open = renderHook(() => useReportSearch())
+    await act(async () => {
+      await open.result.current.search('brittle test')
+    })
+    const openBody = JSON.parse((fetchMock.mock.calls[0][1] as RequestInit).body as string)
+    expect(openBody.report_type).toBeUndefined()
+    expect(openBody.top_k).toBe(6)
+  })
+
   it('parses an event whose type and data arrive in separate network reads', async () => {
     // currentEvent must persist across read() chunks, not reset per chunk.
     mockFetch(sseResponse(['event: token\n', 'data: {"token": "split"}\n\n']))

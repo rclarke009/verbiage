@@ -1,6 +1,11 @@
 """Tests for document metadata extraction."""
 
-from app.document_metadata import detect_storm, extract_address, extract_document_metadata
+from app.document_metadata import (
+    classify_report_type,
+    detect_storm,
+    extract_address,
+    extract_document_metadata,
+)
 
 
 def test_extract_address_from_header():
@@ -52,6 +57,33 @@ def test_extract_address_fl_street_zip_fallback():
         "Inspected after the storm.\n"
     )
     assert extract_address(text) == "412 Example Drive, Sample City, FL 30040"
+
+
+def test_extract_address_from_roof_and_window_headers():
+    roof = "Roof Report - 67 Washington Terrace, Sampletown, FL 30067\n\nSummary"
+    window = "Window Test Report - 12 Pane Lane, Sampletown, FL 30012\n\nOverview"
+    assert extract_address(roof) == "67 Washington Terrace, Sampletown, FL 30067"
+    assert extract_address(window) == "12 Pane Lane, Sampletown, FL 30012"
+
+
+def test_classify_report_type_from_headers():
+    assert classify_report_type("Engineering Report - 1 Main St, Town, FL 30001\n") == "engineering"
+    assert classify_report_type("Roof Report - 2 Main St, Town, FL 30002\n") == "roof"
+    assert classify_report_type("Window Test Report - 3 Main St, Town, FL 30003\n") == "window_test"
+
+
+def test_classify_engineering_body_mentioning_roof_stays_engineering():
+    text = (
+        "Engineering Report - 100 Main St, Sampletown, FL 30010\n\n"
+        "The roof inspection found a brittle test failure. ASTM E1105 was discussed "
+        "for the fenestration at the front elevation.\n"
+    )
+    assert classify_report_type(text) == "engineering"
+
+
+def test_classify_title_without_type_stays_null():
+    text = "The shingles were torn by wind. Repairs are not feasible."
+    assert classify_report_type(text, title="100 Main Street") is None
 
 
 def test_extract_address_prefers_engineering_report_header():

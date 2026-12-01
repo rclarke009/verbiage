@@ -1,9 +1,12 @@
 import type { DocumentSummary } from '../../types'
+import { REPORT_TYPE_OPTIONS } from '../../lib/reportType'
 
 interface Props {
   documents: DocumentSummary[]
   onDelete: (docId: string) => void
   deleting: string | null
+  onReportTypeChange: (docId: string, reportType: string | null) => void
+  updatingType: string | null
 }
 
 function sourceLabel(doc: DocumentSummary): string {
@@ -13,7 +16,13 @@ function sourceLabel(doc: DocumentSummary): string {
   return '—'
 }
 
-export function DocumentTable({ documents, onDelete, deleting }: Props) {
+export function DocumentTable({
+  documents,
+  onDelete,
+  deleting,
+  onReportTypeChange,
+  updatingType,
+}: Props) {
   if (!documents.length) {
     return <p style={{ color: 'var(--app-text-subtle)', fontSize: 14 }}>No documents in the index yet.</p>
   }
@@ -22,7 +31,7 @@ export function DocumentTable({ documents, onDelete, deleting }: Props) {
     <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
       <thead>
         <tr style={{ background: 'var(--app-surface)', textAlign: 'left' }}>
-          {['Title / ID', 'Source', 'Chunks', 'Embed model', 'Updated', ''].map(h => (
+          {['Title / ID', 'Type', 'Source', 'Chunks', 'Embed model', 'Updated', ''].map(h => (
             <th
               key={h}
               style={{ padding: '8px 10px', borderBottom: '1px solid var(--app-border)', fontWeight: 600 }}
@@ -54,6 +63,29 @@ export function DocumentTable({ documents, onDelete, deleting }: Props) {
                 {doc.source_filename && doc.source_filename !== label && (
                   <div style={{ fontSize: 11, color: 'var(--app-text-muted)' }}>{doc.source_filename}</div>
                 )}
+              </td>
+              <td style={{ padding: '8px 10px' }}>
+                <select
+                  aria-label={`Report type for ${label}`}
+                  value={doc.report_type ?? ''}
+                  disabled={updatingType === doc.doc_id}
+                  onChange={e => onReportTypeChange(doc.doc_id, e.target.value || null)}
+                  style={{
+                    border: '1px solid var(--app-border)',
+                    borderRadius: 4,
+                    padding: '2px 6px',
+                    fontSize: 12,
+                    color: 'var(--app-text)',
+                    background: 'var(--app-surface)',
+                  }}
+                >
+                  <option value="">Untyped</option>
+                  {REPORT_TYPE_OPTIONS.map(option => (
+                    <option key={option.id} value={option.id}>
+                      {option.label}
+                    </option>
+                  ))}
+                </select>
               </td>
               <td style={{ padding: '8px 10px', color: 'var(--app-text-muted)' }}>{sourceLabel(doc)}</td>
               <td style={{ padding: '8px 10px' }}>{doc.num_chunks}</td>

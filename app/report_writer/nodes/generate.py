@@ -25,6 +25,7 @@ def _chunk_sources(chunks: list[dict]) -> list[dict]:
             "snippet": (c.get("content_snippet") or "")[:400],
             "document_title": c.get("document_title"),
             "source_url": c.get("source_url"),
+            "report_type": c.get("report_type"),
         }
         for c in chunks
     ]

@@ -59,9 +59,10 @@ const STREAM_STALL_TIMEOUT_MS = 60000
  * are kept newest-first so the UI reads as a stack of lookups, not a dialogue.
  */
 export function useReportSearch(
-  topK = 3,
+  topK = 6,
   retrievalMode: RetrievalMode = 'auto',
   userId: string | null = null,
+  reportType: string | null = null,
 ) {
   const storageKey = resultsStorageKey(userId)
   const [results, setResults] = useState<LookupResult[]>(() => loadStoredResults(storageKey))
@@ -110,6 +111,7 @@ export function useReportSearch(
           question: query,
           top_k: topK,
           retrieval_mode: retrievalMode,
+          ...(reportType ? { report_type: reportType } : {}),
         }),
         signal: controller.signal,
       })
@@ -213,7 +215,7 @@ export function useReportSearch(
         setSearching(false)
       }
     },
-    [searching, topK, retrievalMode],
+    [searching, topK, retrievalMode, reportType],
   )
 
   const removeResult = useCallback((id: string) => {
