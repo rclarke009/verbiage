@@ -30,8 +30,11 @@ RUN grep -v '^sentence-transformers' requirements.txt > /tmp/requirements-base.t
     pip install --no-cache-dir -r /tmp/requirements-base.txt
 
 # Chromium for county property-appraiser screenshots (bounded Playwright scrape).
+# Playwright's driver is a Node binary that needs libatomic before `install` can run.
 ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
-RUN python -m playwright install --with-deps chromium \
+RUN apt-get update && apt-get install -y --no-install-recommends libatomic1 \
+    && rm -rf /var/lib/apt/lists/* \
+    && python -m playwright install --with-deps chromium \
     && chmod -R a+rX /ms-playwright
 
 # Optional reranker stack: heavy downloads often flake on free-tier builders (broken pipe).
