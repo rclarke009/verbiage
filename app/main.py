@@ -17,6 +17,7 @@ from logging.handlers import RotatingFileHandler
 import httpx
 from fastapi import Depends, FastAPI, File, Form, Request, UploadFile, HTTPException
 from fastapi.responses import JSONResponse, RedirectResponse, HTMLResponse, StreamingResponse, Response
+from starlette.concurrency import iterate_in_threadpool
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.cors import CORSMiddleware
 import psycopg2
@@ -34,6 +35,7 @@ from app.db import (
     email_in_signup_allowlist,
     get_document_addresses,
     get_document_file_fields,
+    get_document_source_fields,
     get_document_full_text,
     get_document_index_by_doc_ids,
     get_ingest_batch,
@@ -83,6 +85,7 @@ from app.retrieval import (
     lexical_query_text,
     normalize_retrieval_query,
     resolve_auto_mode,
+    retrieval_text_for_follow_up,
     retrieve_top_k,
     retrieve_top_k_hybrid,
     retrieve_top_k_lexical,
@@ -92,15 +95,20 @@ from app.errors import LLMRateLimitedError, LLMServiceError, LLMTimeoutError, LL
 from app.document_download import (
     MAX_ZIP_DOCS,
     content_disposition,
+    describe_drive_source,
     fetch_drive_source,
     is_drive_backed_source,
+    iter_drive_source_chunks,
+    lookup_drive_file_sizes,
     pack_sources_zip,
     safe_download_filename,
+    zip_budget_error,
 )
 from app.drive_client import (
     list_docs_metadata_async,
     test_connection,
     DriveClientError,
+    DriveFileTooLargeError,
     compute_index_status,
     _drive_modified_to_unix,
     parse_drive_folder_id,
@@ -108,7 +116,7 @@ from app.drive_client import (
     build_drive_folder_context,
 )
 from app.pdf_extract import extract_text_from_pdf, sanitize_doc_id_from_filename
-from app.property_diversity import keep_best_passage_per_property
+from app.property_diversity import drop_excluded_properties, keep_best_passage_per_property
 from app.auth import get_ask_user, get_current_user
 from app.demo import (
     DEMO_GUEST_USER_ID,
@@ -1054,7 +1062,11 @@ def _ask_context_block(chunk: RetrievedChunk) -> str:
     )
 
 
-def _ask_prompt_from_chunks(question: str, top_chunks: list[RetrievedChunk]) -> str | None:
+def _ask_prompt_from_chunks(
+    question: str,
+    top_chunks: list[RetrievedChunk],
+    follow_up: str | None = None,
+) -> str | None:
     """Build LLM user prompt from retrieved chunks. None when there are no chunks."""
     MAX_CONTEXT_CHARS = 8000
     if not top_chunks:
@@ -1069,6 +1081,13 @@ def _ask_prompt_from_chunks(question: str, top_chunks: list[RetrievedChunk]) -> 
         total_len += len(block)
 
     context_str = "\n".join(context_parts) if context_parts else "(No relevant context found.)"
+    reply = (follow_up or "").strip()
+    reply_block = ""
+    if reply:
+        reply_block = (
+            "The user already saw other reports and is asking: " + reply + "\n"
+            "Quote only from the context below.\n\n"
+        )
     return (
         "You help reuse text from past storm-damage reports. Using only the context below, "
         "quote any passages that are relevant to the question. "
@@ -1080,7 +1099,8 @@ def _ask_prompt_from_chunks(question: str, top_chunks: list[RetrievedChunk]) -> 
         "collapse multiple properties into a single \"the subject property\" narrative. "
         "If none of the context is relevant, reply exactly: "
         '"No source documents contain that information."\n\n'
-        "Context:\n" + context_str + "\n\n"
+        + reply_block
+        + "Context:\n" + context_str + "\n\n"
         "Question: " + question
     )
 
@@ -1164,7 +1184,9 @@ async def _retrieve_for_ask(
     one ``doc_id`` widens to ``max(top_k * 4, 20)`` only if a reranker is present;
     otherwise that pool stays ``top_k`` and several passages from the one report are
     kept. An unlocked search always reads ``max(top_k * 8, 40)`` so copies of the
-    same property can be dropped after ranking. The reranker, when it is on, ranks
+    same property can be dropped after ranking. Each ``exclude_doc_ids`` entry adds
+    one more candidate so a follow-up can still fill ``top_k`` after those
+    properties are removed. The reranker, when it is on, ranks
     that wider pool; trimming to ``top_k`` first would keep the duplicates. Eval
     passes an explicit pool width so recall@pool can be scored without loading the
     cross-encoder. ``pool_chunks`` on the outcome is the pre-rerank / pre-slice list.
@@ -1173,12 +1195,13 @@ async def _retrieve_for_ask(
     with rag_phase_span("retrieve", endpoint=rag_endpoint) as retrieve_span:
         top_k = ask_request.top_k
         doc_locked = bool((ask_request.doc_id or "").strip())
+        exclude_ids = list(ask_request.exclude_doc_ids)
         if candidate_k is not None:
             pool_k = candidate_k
         elif doc_locked:
             pool_k = max(top_k * 4, 20) if reranker is not None else top_k
         else:
-            pool_k = max(top_k * 8, 40)
+            pool_k = max(top_k * 8, 40) + len(exclude_ids)
         auto_routed = ask_request.retrieval_mode == "auto"
         resolved_mode = ask_request.retrieval_mode
         gate_blocked = False
@@ -1278,12 +1301,23 @@ async def _retrieve_for_ask(
         else:
             ranked = await _rank()
 
-        if not doc_locked:
-            addresses: dict[str, str | None] = {}
-            if conn is not None and ranked:
+        addresses: dict[str, str | None] = {}
+        need_addresses = bool(ranked) and (not doc_locked or bool(exclude_ids))
+        if conn is not None and (need_addresses or exclude_ids):
+            lookup_ids = list(dict.fromkeys([*exclude_ids, *[c.doc_id for c in ranked]]))
+            if lookup_ids:
                 addresses = await asyncio.to_thread(
-                    get_document_addresses, conn, [c.doc_id for c in ranked],
+                    get_document_addresses, conn, lookup_ids,
                 )
+        if exclude_ids and ranked:
+            titles: dict[str, str | None] = {}
+            if conn is not None:
+                fields = await asyncio.to_thread(
+                    get_document_source_fields, conn, exclude_ids,
+                )
+                titles = {doc_id: row[0] for doc_id, row in fields.items()}
+            ranked = drop_excluded_properties(ranked, addresses, exclude_ids, titles)
+        if not doc_locked:
             ranked = keep_best_passage_per_property(ranked, addresses, top_k)
         return _outcome(ranked)
 
@@ -1367,7 +1401,9 @@ async def _run_ask_rag_with_corrective(
     builder.embed_model = embedder.model
 
     original_question = ask_request.question
-    retrieval_q = normalize_retrieval_query(original_question)
+    retrieval_q = normalize_retrieval_query(
+        retrieval_text_for_follow_up(original_question, ask_request.follow_up)
+    )
     builder.normalized_query = retrieval_q
     retrieval_request = ask_request.model_copy(update={"question": retrieval_q})
     logger.info("ask: embedding query (1 text)")
@@ -1388,7 +1424,9 @@ async def _run_ask_rag_with_corrective(
     record_rag_phase_seconds("retrieve", rag_endpoint, retrieve_elapsed)
     top_chunks = outcome.chunks
 
-    prompt = _ask_prompt_from_chunks(original_question, top_chunks)
+    prompt = _ask_prompt_from_chunks(
+        original_question, top_chunks, ask_request.follow_up,
+    )
     if prompt is None:
         record_no_context_response(rag_endpoint)
         set_refused_attribute(trace.get_current_span(), True)
@@ -1444,7 +1482,9 @@ async def _run_ask_rag_with_corrective(
     builder.apply_retrieve(retry_outcome, elapsed_ms=retrieve_elapsed * 1000.0)
     record_rag_phase_seconds("retrieve", rag_endpoint, retrieve_elapsed)
     retry_chunks = retry_outcome.chunks
-    retry_prompt = _ask_prompt_from_chunks(original_question, retry_chunks)
+    retry_prompt = _ask_prompt_from_chunks(
+        original_question, retry_chunks, ask_request.follow_up,
+    )
     debug = RetrievalDebug(
         retried=True,
         original_query=original_question,
@@ -1700,15 +1740,20 @@ async def download_document_file(
             status_code=404,
             detail="Original file is not available for download",
         )
+    preferred = source_filename or title
     try:
-        data, mime, filename = await asyncio.to_thread(
-            fetch_drive_source, doc_id, source_filename or title
+        mime, filename, export_pdf = await asyncio.to_thread(
+            describe_drive_source, doc_id, preferred
         )
+    except DriveFileTooLargeError as e:
+        raise HTTPException(status_code=413, detail=str(e)) from e
     except DriveClientError as e:
         raise HTTPException(status_code=503, detail=str(e) or "Download failed") from e
-    download_name = safe_download_filename(filename or source_filename or title)
-    return Response(
-        content=data,
+    download_name = safe_download_filename(filename or preferred)
+    return StreamingResponse(
+        iterate_in_threadpool(
+            iter_drive_source_chunks(doc_id, export_pdf=export_pdf)
+        ),
         media_type=mime or "application/octet-stream",
         headers={"Content-Disposition": content_disposition(download_name)},
     )
@@ -1735,6 +1780,28 @@ async def download_documents_zip(
         return get_document_file_fields(conn, doc_ids)
 
     meta_by_id = with_db_conn_retry_sync(request, lookup)
+    drive_ids: list[str] = []
+    for did in doc_ids:
+        meta = meta_by_id.get(did) if meta_by_id else None
+        if not meta:
+            continue
+        _title, source, _source_url, _source_filename = meta
+        if is_drive_backed_source(source):
+            drive_ids.append(did)
+
+    size_failures: dict[str, str] = {}
+    if drive_ids:
+        try:
+            sizes = await asyncio.to_thread(lookup_drive_file_sizes, drive_ids)
+        except DriveClientError as e:
+            raise HTTPException(status_code=503, detail=str(e) or "Download failed") from e
+        for did in drive_ids:
+            if did not in sizes:
+                size_failures[did] = "Could not read file size"
+        budget_error = zip_budget_error([sizes[did] for did in drive_ids if did in sizes])
+        if budget_error:
+            raise HTTPException(status_code=413, detail=budget_error)
+
     files: list[tuple[str, bytes]] = []
     failures: list[str] = []
     for did in doc_ids:
@@ -1746,6 +1813,9 @@ async def download_documents_zip(
         label = source_filename or title or did
         if not is_drive_backed_source(source):
             failures.append(f"{label}: Original file is not available for download")
+            continue
+        if did in size_failures:
+            failures.append(f"{label}: {size_failures[did]}")
             continue
         try:
             data, _mime, filename = await asyncio.to_thread(

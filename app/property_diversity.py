@@ -62,6 +62,37 @@ def property_key(address: str | None, title: str | None, doc_id: str) -> str:
     return f"doc:{doc_id}"
 
 
+def drop_excluded_properties(
+    chunks: list[RetrievedChunk],
+    addresses_by_doc: dict[str, str | None],
+    excluded_doc_ids: list[str],
+    titles_by_doc: dict[str, str | None] | None = None,
+) -> list[RetrievedChunk]:
+    """Drop every chunk whose property matches an already-shown document.
+
+    A second PDF of the same street is the same property, so excluding one
+    doc id removes the copies too.
+    """
+    titles = titles_by_doc or {}
+    excluded = {
+        property_key(addresses_by_doc.get(doc_id), titles.get(doc_id), doc_id)
+        for doc_id in excluded_doc_ids
+        if doc_id
+    }
+    if not excluded:
+        return chunks
+    return [
+        chunk
+        for chunk in chunks
+        if property_key(
+            addresses_by_doc.get(chunk.doc_id),
+            chunk.document_title or titles.get(chunk.doc_id),
+            chunk.doc_id,
+        )
+        not in excluded
+    ]
+
+
 def keep_best_passage_per_property(
     chunks: list[RetrievedChunk],
     addresses_by_doc: dict[str, str | None],

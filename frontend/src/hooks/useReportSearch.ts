@@ -1,5 +1,5 @@
 import { useState, useCallback, useEffect, useRef } from 'react'
-import type { LookupResult, RetrievalDebug, Source } from '../types'
+import type { FollowUpTurn, LookupResult, RetrievalDebug, Source } from '../types'
 
 import { apiOrigin, getAuthFetchInit } from '../lib/api'
 
@@ -40,7 +40,11 @@ function loadStoredResults(storageKey: string): LookupResult[] {
     const parsed = JSON.parse(raw)
     if (!Array.isArray(parsed)) return []
     // A result persisted mid-stream should not come back as "still streaming".
-    return (parsed as LookupResult[]).map(r => ({ ...r, streaming: false }))
+    return (parsed as LookupResult[]).map(r => ({
+      ...r,
+      streaming: false,
+      followUps: (r.followUps ?? []).map(turn => ({ ...turn, streaming: false })),
+    }))
   } catch {
     return []
   }
@@ -53,10 +57,142 @@ type RetrievalMode = 'vector' | 'lexical' | 'hybrid' | 'auto'
 // reader would otherwise hang forever with no error and the UI would spin indefinitely.
 const STREAM_STALL_TIMEOUT_MS = 60000
 
+const MAX_EXCLUDED_DOCS = 40
+
+interface AskStreamHandlers {
+  onToken: (token: string) => void
+  onSources: (data: Record<string, unknown>) => void
+  onError: (message: string) => void
+  onDone: () => void
+}
+
+/** POST /ask/stream and apply SSE frames. Calls onDone when the stream ends. */
+async function streamAsk(body: Record<string, unknown>, handlers: AskStreamHandlers): Promise<void> {
+  const controller = new AbortController()
+  const init = await getAuthFetchInit({
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+    signal: controller.signal,
+  })
+
+  let streamError: string | null = null
+  let stalled = false
+  let stallTimer: ReturnType<typeof setTimeout> | undefined
+  const armStallTimer = () => {
+    if (stallTimer) clearTimeout(stallTimer)
+    stallTimer = setTimeout(() => {
+      stalled = true
+      controller.abort()
+    }, STREAM_STALL_TIMEOUT_MS)
+  }
+  const clearStallTimer = () => {
+    if (stallTimer) clearTimeout(stallTimer)
+    stallTimer = undefined
+  }
+
+  try {
+    armStallTimer()
+    const response = await fetch(`${apiOrigin()}/ask/stream`, init)
+    if (!response.ok) {
+      const t = (await response.text()).trim()
+      throw new Error(t || response.statusText || `HTTP ${response.status}`)
+    }
+    if (!response.body) throw new Error('No response body')
+
+    const reader = response.body.getReader()
+    const decoder = new TextDecoder()
+    let buffer = ''
+    let currentEvent = ''
+
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      armStallTimer()
+      buffer += decoder.decode(value, { stream: true })
+
+      const lines = buffer.split('\n')
+      buffer = lines.pop() ?? ''
+
+      for (const line of lines) {
+        if (line === '') {
+          currentEvent = ''
+          continue
+        }
+        if (line.startsWith('event:')) {
+          currentEvent = line.slice(6).trim()
+        } else if (line.startsWith('data:')) {
+          const dataStr = line.slice(5).trim()
+          try {
+            const data = JSON.parse(dataStr) as Record<string, unknown>
+            if (currentEvent === 'token' && typeof data.token === 'string') {
+              handlers.onToken(data.token)
+            } else if (currentEvent === 'sources') {
+              handlers.onSources(data)
+            } else if (currentEvent === 'error') {
+              const detail = typeof data.detail === 'string' ? data.detail : ''
+              streamError =
+                detail === 'retrieval_failed'
+                  ? 'Search failed while retrieving from the report library. Please try again.'
+                  : detail || 'The server reported an error while searching.'
+            }
+          } catch {
+            /* ignore malformed SSE lines */
+          }
+        }
+      }
+    }
+  } catch (err) {
+    if (stalled) {
+      streamError =
+        'The server stopped responding. It may have timed out or restarted mid-request. Please try again.'
+    } else {
+      const msg = err instanceof Error && err.message ? err.message : ''
+      streamError = msg || 'Something went wrong while contacting the server.'
+    }
+  } finally {
+    clearStallTimer()
+    if (streamError) handlers.onError(streamError)
+    handlers.onDone()
+  }
+}
+
+function applySourceEvent<T extends LookupResult | FollowUpTurn>(
+  prev: T,
+  data: Record<string, unknown>,
+): T {
+  const corpusRaw = data.corpus
+  const corpus = corpusRaw === 'demo' || corpusRaw === 'live' ? corpusRaw : null
+  return {
+    ...prev,
+    sources: Array.isArray(data.sources) ? (data.sources as Source[]) : prev.sources,
+    chunksUsed: typeof data.chunks_used === 'number' ? data.chunks_used : prev.chunksUsed,
+    retrievalDebug: parseRetrievalDebug(data.retrieval_debug),
+    corpus,
+  }
+}
+
+function shownDocIds(result: LookupResult): string[] {
+  const ids: string[] = []
+  const seen = new Set<string>()
+  const add = (sources: Source[]) => {
+    for (const source of sources) {
+      const docId = (source.doc_id || '').trim()
+      if (!docId || seen.has(docId)) continue
+      seen.add(docId)
+      ids.push(docId)
+    }
+  }
+  add(result.sources)
+  for (const turn of result.followUps ?? []) add(turn.sources)
+  return ids.slice(0, MAX_EXCLUDED_DOCS)
+}
+
 /**
- * Stateless report search. Each call to `search` is an independent lookup — no
- * conversation history is sent to the backend (it embeds only the query). Results
- * are kept newest-first so the UI reads as a stack of lookups, not a dialogue.
+ * Report search. Each call to `search` is an independent lookup. A reply on a
+ * result sends the original question again, plus the reply and the doc ids
+ * already shown, so the next answer can skip those properties.
+ * Results are kept newest-first.
  */
 export function useReportSearch(
   topK = 6,
@@ -66,18 +202,19 @@ export function useReportSearch(
 ) {
   const storageKey = resultsStorageKey(userId)
   const [results, setResults] = useState<LookupResult[]>(() => loadStoredResults(storageKey))
+  const [loadedKey, setLoadedKey] = useState(storageKey)
   const [searching, setSearching] = useState(false)
-  const persistReady = useRef(false)
 
-  useEffect(() => {
-    persistReady.current = false
+  if (loadedKey !== storageKey) {
+    setLoadedKey(storageKey)
     setResults(loadStoredResults(storageKey))
-  }, [storageKey])
+  }
 
+  const persistedKey = useRef<string | null>(null)
   useEffect(() => {
     if (typeof window === 'undefined') return
-    if (!persistReady.current) {
-      persistReady.current = true
+    if (persistedKey.current !== storageKey) {
+      persistedKey.current = storageKey
       return
     }
     window.localStorage.setItem(storageKey, JSON.stringify(results))
@@ -86,6 +223,11 @@ export function useReportSearch(
       window.localStorage.removeItem(`${RESULTS_STORAGE_KEY}:guest`)
     }
   }, [results, storageKey, userId])
+
+  const resultsRef = useRef(results)
+  useEffect(() => {
+    resultsRef.current = results
+  }, [results])
 
   const search = useCallback(
     async (query: string) => {
@@ -102,118 +244,82 @@ export function useReportSearch(
         setResults(prev => prev.map(r => (r.id === id ? updater(r) : r)))
       }
 
-      const urlForFetch = `${apiOrigin()}/ask/stream`
-      const controller = new AbortController()
-      const init = await getAuthFetchInit({
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+      await streamAsk(
+        {
           question: query,
           top_k: topK,
           retrieval_mode: retrievalMode,
           ...(reportType ? { report_type: reportType } : {}),
-        }),
-        signal: controller.signal,
-      })
+        },
+        {
+          onToken: token => patch(r => ({ ...r, answer: r.answer + token })),
+          onSources: data => patch(r => applySourceEvent(r, data)),
+          onError: message =>
+            patch(r => ({ ...r, answer: r.answer ? r.answer : `Error: ${message}` })),
+          onDone: () => patch(r => ({ ...r, streaming: false })),
+        },
+      )
+      setSearching(false)
+    },
+    [searching, topK, retrievalMode, reportType],
+  )
 
-      let streamError: string | null = null
-      // Watchdog: reset on every byte received. If it fires, the stream has stalled
-      // (server likely died mid-response) and we abort so the reader stops hanging.
-      let stalled = false
-      let stallTimer: ReturnType<typeof setTimeout> | undefined
-      const armStallTimer = () => {
-        if (stallTimer) clearTimeout(stallTimer)
-        stallTimer = setTimeout(() => {
-          stalled = true
-          controller.abort()
-        }, STREAM_STALL_TIMEOUT_MS)
+  const followUp = useCallback(
+    async (resultId: string, text: string) => {
+      if (searching) return
+      const prompt = text.trim()
+      if (!prompt) return
+      const current = resultsRef.current.find(r => r.id === resultId)
+      if (!current || current.streaming || (current.followUps ?? []).some(turn => turn.streaming)) {
+        return
       }
-      const clearStallTimer = () => {
-        if (stallTimer) clearTimeout(stallTimer)
-        stallTimer = undefined
+
+      const turnId = newId()
+      const turn: FollowUpTurn = {
+        id: turnId,
+        prompt,
+        answer: '',
+        sources: [],
+        chunksUsed: 0,
+        streaming: true,
       }
+      setSearching(true)
+      setResults(prev =>
+        prev.map(r =>
+          r.id === resultId ? { ...r, followUps: [...(r.followUps ?? []), turn] } : r,
+        ),
+      )
 
-      try {
-        armStallTimer()
-        const response = await fetch(urlForFetch, init)
-        if (!response.ok) {
-          const t = (await response.text()).trim()
-          // statusText is empty over HTTP/2, so always fall back to the status code
-          // to avoid surfacing a bare "Error:" with no detail.
-          throw new Error(t || response.statusText || `HTTP ${response.status}`)
-        }
-        if (!response.body) throw new Error('No response body')
-
-        const reader = response.body.getReader()
-        const decoder = new TextDecoder()
-        let buffer = ''
-        // Track the event type across read() chunks; an SSE frame can be split
-        // across network reads, and is terminated by a blank line.
-        let currentEvent = ''
-
-        while (true) {
-          const { done, value } = await reader.read()
-          if (done) break
-          armStallTimer()
-          buffer += decoder.decode(value, { stream: true })
-
-          const lines = buffer.split('\n')
-          buffer = lines.pop() ?? ''
-
-          for (const line of lines) {
-            if (line === '') {
-              currentEvent = ''
-              continue
+      const patchTurn = (updater: (turn: FollowUpTurn) => FollowUpTurn) => {
+        setResults(prev =>
+          prev.map(r => {
+            if (r.id !== resultId) return r
+            return {
+              ...r,
+              followUps: (r.followUps ?? []).map(item => (item.id === turnId ? updater(item) : item)),
             }
-            if (line.startsWith('event:')) {
-              currentEvent = line.slice(6).trim()
-            } else if (line.startsWith('data:')) {
-              const dataStr = line.slice(5).trim()
-              try {
-                const data = JSON.parse(dataStr) as Record<string, unknown>
-                if (currentEvent === 'token' && typeof data.token === 'string') {
-                  patch(r => ({ ...r, answer: r.answer + data.token }))
-                } else if (currentEvent === 'sources') {
-                  const corpusRaw = data.corpus
-                  const corpus =
-                    corpusRaw === 'demo' || corpusRaw === 'live' ? corpusRaw : null
-                  patch(r => ({
-                    ...r,
-                    sources: Array.isArray(data.sources) ? (data.sources as Source[]) : r.sources,
-                    chunksUsed:
-                      typeof data.chunks_used === 'number' ? data.chunks_used : r.chunksUsed,
-                    retrievalDebug: parseRetrievalDebug(data.retrieval_debug),
-                    corpus,
-                  }))
-                } else if (currentEvent === 'error') {
-                  const detail = typeof data.detail === 'string' ? data.detail : ''
-                  streamError =
-                    detail === 'retrieval_failed'
-                      ? 'Search failed while retrieving from the report library. Please try again.'
-                      : detail || 'The server reported an error while searching.'
-                }
-              } catch {
-                /* ignore malformed SSE lines */
-              }
-            }
-          }
-        }
-      } catch (err) {
-        if (stalled) {
-          streamError =
-            'The server stopped responding. It may have timed out or restarted mid-request. Please try again.'
-        } else {
-          const msg = err instanceof Error && err.message ? err.message : ''
-          streamError = msg || 'Something went wrong while contacting the server.'
-        }
-      } finally {
-        clearStallTimer()
-        if (streamError) {
-          patch(r => ({ ...r, answer: r.answer ? r.answer : `Error: ${streamError}` }))
-        }
-        patch(r => ({ ...r, streaming: false }))
-        setSearching(false)
+          }),
+        )
       }
+
+      await streamAsk(
+        {
+          question: current.query,
+          follow_up: prompt,
+          exclude_doc_ids: shownDocIds(current),
+          top_k: topK,
+          retrieval_mode: retrievalMode,
+          ...(reportType ? { report_type: reportType } : {}),
+        },
+        {
+          onToken: token => patchTurn(item => ({ ...item, answer: item.answer + token })),
+          onSources: data => patchTurn(item => applySourceEvent(item, data)),
+          onError: message =>
+            patchTurn(item => ({ ...item, answer: item.answer ? item.answer : `Error: ${message}` })),
+          onDone: () => patchTurn(item => ({ ...item, streaming: false })),
+        },
+      )
+      setSearching(false)
     },
     [searching, topK, retrievalMode, reportType],
   )
@@ -233,5 +339,5 @@ export function useReportSearch(
     }
   }, [storageKey, userId])
 
-  return { results, searching, search, removeResult, clearResults }
+  return { results, searching, search, followUp, removeResult, clearResults }
 }

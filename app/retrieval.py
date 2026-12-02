@@ -156,6 +156,35 @@ _REQUEST_FILLER_SUFFIX = re.compile(
 )
 
 
+# A reply that only asks for another batch, with no new topic words.
+_CONTINUATION_ONLY = re.compile(
+    r"(?:more(?:\s+like\s+(?:this|these|that|those))?|"
+    r"different(?:\s+(?:ones|properties|reports|passages|examples))?|"
+    r"others?|other(?:\s+(?:ones|properties|reports|examples|passages))?|"
+    r"another|give me more|show(?:\s+me)?\s+more)\.?",
+    re.IGNORECASE,
+)
+
+
+def retrieval_text_for_follow_up(question: str, follow_up: str | None) -> str:
+    """Text to embed for a reply.
+
+    Short continuations ("more", "different properties") stay on the original
+    question. A reply that names a further constraint is appended, and the
+    caller still runs ``normalize_retrieval_query`` so request wording drops out.
+    """
+    base = (question or "").strip()
+    extra = (follow_up or "").strip()
+    if not extra or _CONTINUATION_ONLY.fullmatch(extra):
+        return base
+    extra_topic = normalize_retrieval_query(extra)
+    if not extra_topic:
+        return base
+    if not base:
+        return extra_topic
+    return f"{base}\n{extra_topic}"
+
+
 def normalize_retrieval_query(question: str) -> str:
     """Topic text for embed + lexical search (prompt still uses the original question).
 

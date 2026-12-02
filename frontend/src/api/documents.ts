@@ -105,13 +105,30 @@ export async function downloadDocumentsZip(docIds: string[]): Promise<void> {
   triggerBlobDownload(blob, name)
 }
 
+/** Called with the 1-based index of the file about to download. */
+export type CitedDownloadProgress = (current: number, total: number) => void
+
+/**
+ * Save each cited report as its own file. One request at a time so a multi-file
+ * download cannot buffer every PDF in the server process.
+ * Returns a message per file that failed; earlier files may already have saved.
+ */
 export async function downloadCitedSources(
   items: { docId: string; filename: string }[],
-): Promise<void> {
-  if (items.length === 1) {
-    await downloadDocumentFile(items[0].docId, items[0].filename || 'document')
-    return
+  onProgress?: CitedDownloadProgress,
+): Promise<string[]> {
+  const failures: string[] = []
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i]
+    onProgress?.(i + 1, items.length)
+    const label = item.filename || item.docId
+    try {
+      await downloadDocumentFile(item.docId, label || 'document')
+    } catch (e) {
+      const msg = e instanceof Error && e.message ? e.message : 'Could not download'
+      failures.push(`${label}: ${msg}`)
+    }
   }
-  await downloadDocumentsZip(items.map(i => i.docId))
+  return failures
 }
 

@@ -7,7 +7,14 @@ import pytest
 import app.main as main
 from app.config import RAG_MIN_RELEVANCE_SCORE
 from app.models import AskRequest, RetrievedChunk
-from app.retrieval import FusedHit, _rrf_fuse, lexical_query_text, normalize_retrieval_query, resolve_auto_mode
+from app.retrieval import (
+    FusedHit,
+    _rrf_fuse,
+    lexical_query_text,
+    normalize_retrieval_query,
+    resolve_auto_mode,
+    retrieval_text_for_follow_up,
+)
 
 _BELOW_GATE = RAG_MIN_RELEVANCE_SCORE - 0.1
 _ABOVE_GATE = RAG_MIN_RELEVANCE_SCORE + 0.1
@@ -402,3 +409,28 @@ def test_retrieve_for_ask_lexical_never_gated_despite_low_score(monkeypatch):
     out = asyncio.run(main._retrieve_for_ask(None, req, [0.0], "model", "sync", None))
 
     assert [c.chunk_id for c in out.chunks] == ["l"]
+
+
+def test_follow_up_more_embeds_the_original_question():
+    original = "hail damage on architectural shingles"
+    for reply in ("more like these", "Different properties", "other reports"):
+        embedded = normalize_retrieval_query(retrieval_text_for_follow_up(original, reply))
+        assert embedded == normalize_retrieval_query(original)
+
+
+def test_follow_up_with_a_new_topic_includes_that_topic():
+    embedded = normalize_retrieval_query(
+        retrieval_text_for_follow_up("hail damage", "only metal panel roofs")
+    )
+    assert "hail damage" in embedded
+    assert "metal panel roofs" in embedded
+
+
+def test_ask_request_strips_follow_up_and_duplicate_doc_ids():
+    req = AskRequest(
+        question="hail damage",
+        follow_up="  more like these  ",
+        exclude_doc_ids=[" doc-a ", "doc-a", ""],
+    )
+    assert req.follow_up == "more like these"
+    assert req.exclude_doc_ids == ["doc-a"]

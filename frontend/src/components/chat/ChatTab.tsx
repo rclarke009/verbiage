@@ -25,7 +25,7 @@ export function ChatTab() {
   const guestDemo = !session && (!!publicConfig?.demo_mode || !!publicConfig?.demo_anonymous)
   const [showRetrievalDebug, setShowRetrievalDebug] = useState(loadShowRetrievalDebug)
   const [reportType, setReportType] = useState('')
-  const { results, searching, search, removeResult, clearResults } = useReportSearch(
+  const { results, searching, search, followUp, removeResult, clearResults } = useReportSearch(
     6,
     'auto',
     session?.user?.id ?? null,
@@ -111,8 +111,9 @@ export function ChatTab() {
           <div style={{ color: 'var(--app-text-subtle)', textAlign: 'center', marginTop: 40, fontSize: 14 }}>
             <p>Search past reports for a damage type.</p>
             <p style={{ fontSize: 12 }}>
-              Each search is independent and grounded in retrieved passages. Save the text you
-              want to reuse to your collection on the right.
+              Each search is independent and grounded in retrieved passages. Reply on a
+              result to ask for more or different passages of that topic. Save the text
+              you want to reuse to your collection on the right.
             </p>
           </div>
         ) : (
@@ -124,6 +125,8 @@ export function ChatTab() {
                   result={r}
                   onSave={savePassage}
                   onRemove={removeResult}
+                  onFollowUp={followUp}
+                  followUpDisabled={searching}
                   showRetrievalDebug={showRetrievalDebug}
                   canDownloadSources={!!session}
                 />

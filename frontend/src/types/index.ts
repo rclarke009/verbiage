@@ -18,7 +18,19 @@ export interface Message {
   chunks_used?: number
 }
 
-/** One self-contained lookup: a query and the passages it returned. Not a chat turn. */
+/** A reply on one lookup: more or different passages of the same question. */
+export interface FollowUpTurn {
+  id: string
+  prompt: string
+  answer: string
+  sources: Source[]
+  chunksUsed: number
+  streaming: boolean
+  retrievalDebug?: RetrievalDebug | null
+  corpus?: 'live' | 'demo' | null
+}
+
+/** One lookup: a query, the passages it returned, and any replies for more. */
 export interface LookupResult {
   id: string
   query: string
@@ -28,6 +40,7 @@ export interface LookupResult {
   streaming: boolean
   retrievalDebug?: RetrievalDebug | null
   corpus?: 'live' | 'demo' | null
+  followUps?: FollowUpTurn[]
 }
 
 /** Present when Ask ran soft-refuse → rewrite-once corrective retrieval. */

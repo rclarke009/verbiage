@@ -4,7 +4,7 @@ import asyncio
 
 import app.main as main
 from app.models import AskRequest, RetrievedChunk
-from app.property_diversity import keep_best_passage_per_property
+from app.property_diversity import drop_excluded_properties, keep_best_passage_per_property
 
 
 def _chunk(
@@ -135,3 +135,62 @@ def test_retrieve_for_ask_ranks_wide_pool_before_property_filter(monkeypatch):
     assert captured["top_k"] == 40  # max(3 * 8, 40)
     assert reranker.top_k == len(chunks)  # whole pool ranked, not trimmed to 3 first
     assert [c.chunk_id for c in out.chunks] == ["h1", "rice", "cashew"]
+
+
+def test_drop_excluded_title_removes_the_other_copy_of_that_street():
+    chunks = [
+        _chunk("full", "doc-full", title="1737 SE Hammerly full resolution"),
+        _chunk("palm", "doc-palm", title="500 Palm Bay Rd signed"),
+    ]
+    kept = drop_excluded_properties(
+        chunks,
+        {},
+        ["doc-draft"],
+        {"doc-draft": "1737 SE Hammerly draft"},
+    )
+    assert [c.chunk_id for c in kept] == ["palm"]
+
+
+def test_retrieve_for_ask_skips_excluded_property_and_widens_pool(monkeypatch):
+    chunks = [
+        _chunk("h1", "hammerly-draft", title="1737 SE Hammerly draft", score=0.99),
+        _chunk("h2", "hammerly-full", title="1737 SE Hammerly full resolution", score=0.98),
+        _chunk("rice", "rice", title="10 Rice St", score=0.5),
+        _chunk("cashew", "cashew", title="20 Cashew Ln", score=0.4),
+    ]
+    captured: dict = {}
+
+    def fake_vector(conn, query_vec, top_k, doc_id=None, embedding_model=None, report_type=None):
+        captured["top_k"] = top_k
+        return chunks
+
+    monkeypatch.setattr(main, "retrieve_top_k", fake_vector)
+    monkeypatch.setattr(main, "record_retrieval_scores", lambda *a, **k: None)
+    monkeypatch.setattr(
+        main,
+        "get_document_addresses",
+        lambda conn, doc_ids: {
+            "hammerly-draft": "1737 SE Hammerly Blvd",
+            "hammerly-full": "1737 Southeast Hammerly Boulevard",
+            "rice": "10 Rice St",
+            "cashew": "20 Cashew Ln",
+        },
+    )
+    monkeypatch.setattr(
+        main,
+        "get_document_source_fields",
+        lambda conn, doc_ids: {
+            "hammerly-draft": ("1737 SE Hammerly draft", None, None),
+        },
+    )
+
+    req = AskRequest(
+        question="architectural shingles and wind",
+        retrieval_mode="vector",
+        top_k=3,
+        exclude_doc_ids=["hammerly-draft"],
+    )
+    out = asyncio.run(main._retrieve_for_ask(object(), req, [0.0], "model", "sync", None))
+
+    assert captured["top_k"] == 41  # max(3 * 8, 40) plus one excluded doc
+    assert [c.chunk_id for c in out.chunks] == ["rice", "cashew"]

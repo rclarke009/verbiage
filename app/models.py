@@ -103,6 +103,34 @@ class AskRequest(BaseModel):
             "Omitted searches the whole library."
         ),
     )
+    follow_up: str | None = Field(
+        default=None,
+        max_length=500,
+        description=(
+            "Reply on a previous answer asking for more or different passages. "
+            "Retrieval stays on `question` unless this adds a new topic."
+        ),
+    )
+    exclude_doc_ids: list[str] = Field(
+        default_factory=list,
+        max_length=40,
+        description="Doc ids already shown; matching properties are left out of this answer.",
+    )
+
+    @model_validator(mode="after")
+    def clean_follow_up(self) -> "AskRequest":
+        follow = (self.follow_up or "").strip() or None
+        ids: list[str] = []
+        seen: set[str] = set()
+        for raw in self.exclude_doc_ids:
+            doc_id = (raw or "").strip()
+            if not doc_id or doc_id in seen:
+                continue
+            seen.add(doc_id)
+            ids.append(doc_id)
+        self.follow_up = follow
+        self.exclude_doc_ids = ids
+        return self
 
 class RetrievedChunk(BaseModel):
     chunk_id: str = Field(..., description="chunk_id")

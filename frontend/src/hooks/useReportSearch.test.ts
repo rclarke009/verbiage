@@ -174,4 +174,42 @@ describe('useReportSearch', () => {
 
     expect(result.current.results[0].answer).toBe('split')
   })
+
+  it('appends a reply on the same result and sends the docs already shown', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        sseResponse([
+          'event: sources\ndata: {"sources": [{"filename": "a.pdf", "doc_id": "doc-a"}, {"filename": "b.pdf", "doc_id": "doc-b"}], "chunks_used": 2}\n\n',
+          'event: token\ndata: {"token": "First."}\n\n',
+        ]),
+      )
+      .mockResolvedValueOnce(
+        sseResponse([
+          'event: sources\ndata: {"sources": [{"filename": "c.pdf", "doc_id": "doc-c"}], "chunks_used": 1}\n\n',
+          'event: token\ndata: {"token": "Next."}\n\n',
+        ]),
+      )
+    vi.stubGlobal('fetch', fetchMock)
+
+    const { result } = renderHook(() => useReportSearch())
+    await act(async () => {
+      await result.current.search('hail damage')
+    })
+    const id = result.current.results[0].id
+    await act(async () => {
+      await result.current.followUp(id, 'More like these')
+    })
+
+    const body = JSON.parse((fetchMock.mock.calls[1][1] as RequestInit).body as string)
+    expect(body.question).toBe('hail damage')
+    expect(body.follow_up).toBe('More like these')
+    expect(body.exclude_doc_ids).toEqual(['doc-a', 'doc-b'])
+    expect(result.current.results).toHaveLength(1)
+    expect(result.current.results[0].answer).toBe('First.')
+    const reply = result.current.results[0].followUps?.[0]
+    expect(reply?.answer).toBe('Next.')
+    expect(reply?.streaming).toBe(false)
+    expect(reply?.sources[0].doc_id).toBe('doc-c')
+  })
 })

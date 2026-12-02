@@ -24,6 +24,7 @@ export function SourceList({ sources, chunksUsed, canDownload = false }: Props) 
   const [open, setOpen] = useState(true)
   const [selected, setSelected] = useState<Set<string>>(() => new Set())
   const [downloading, setDownloading] = useState(false)
+  const [progress, setProgress] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
 
   const unique = useMemo(() => uniqueSourcesByDoc(sources), [sources])
@@ -57,14 +58,21 @@ export function SourceList({ sources, chunksUsed, canDownload = false }: Props) 
     if (!items.length || downloading) return
     setDownloading(true)
     setError(null)
+    setProgress(items.length > 1 ? `Downloading 1 of ${items.length}` : 'Downloading…')
     try {
-      await downloadCitedSources(items)
+      const failures = await downloadCitedSources(items, (current, total) => {
+        setProgress(total > 1 ? `Downloading ${current} of ${total}` : 'Downloading…')
+      })
+      if (failures.length) setError(failures.join('; '))
     } catch (e) {
       setError(e instanceof Error && e.message ? e.message : 'Could not download sources')
     } finally {
       setDownloading(false)
+      setProgress(null)
     }
   }
+
+  const busyLabel = progress ?? 'Downloading…'
 
   const showDownload = canDownload
 
@@ -107,7 +115,7 @@ export function SourceList({ sources, chunksUsed, canDownload = false }: Props) 
                 disabled={downloading || selectedItems.length === 0}
                 onClick={() => runDownload(selectedItems.map(s => ({ docId: s.docId, filename: s.filename })))}
               >
-                {downloading ? 'Downloading…' : 'Download selected'}
+                {downloading ? busyLabel : 'Download selected'}
               </button>
               <button
                 type="button"
@@ -118,7 +126,7 @@ export function SourceList({ sources, chunksUsed, canDownload = false }: Props) 
                   runDownload(unique.filter(u => u.downloadable).map(s => ({ docId: s.docId, filename: s.filename })))
                 }}
               >
-                Download all
+                {downloading ? busyLabel : 'Download all'}
               </button>
               {downloadableIds.length === 0 && (
                 <span style={{ fontSize: 12, color: 'var(--app-text-subtle)' }}>

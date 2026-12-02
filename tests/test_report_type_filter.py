@@ -58,6 +58,12 @@ def test_ask_prompt_names_the_source_report_type():
     assert "Report type: Roof Report" in prompt
     assert "past storm-damage reports" in prompt
     assert "past engineering reports" not in prompt
+    follow = main._ask_prompt_from_chunks(
+        "what did the brittle test show?", [chunk], "shorter quotes",
+    )
+    assert follow is not None
+    assert "shorter quotes" in follow
+    assert "Question: what did the brittle test show?" in follow
 
 
 def _run_lexical_ask(monkeypatch, report_type):
